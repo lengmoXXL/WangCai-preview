@@ -6,7 +6,7 @@ import { imageMime, machineKey, noPreview, type FileClick } from './shared';
 // keeps Core's font.
 export const config = {
   font: {
-    family: { type: 'string', default: '"DejaVuSansM Nerd Font Mono", monospace' },
+    family: { type: 'string', default: 'Menlo, monospace' },
     size: { type: 'number', default: 13 },
   },
 };
