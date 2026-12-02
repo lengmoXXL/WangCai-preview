@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdirSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { until, withWindow } = require('@lengmoxxl/wangcai-testkit');
 
@@ -18,7 +18,9 @@ const openWorkspaceMenu = async (page) => {
 const createWorkspace = async (page) => {
   await openWorkspaceMenu(page);
   await page.locator('#workspace-row-menu').getByRole('menuitem', { name: '新建 本机', exact: true }).click();
-  await page.locator('.terminal-pane.active .xterm-screen').filter({ hasText: /\S/ }).waitFor();
+  // The terminal draws its text on a canvas, so no text reaches the DOM: the active pane's screen, with its render
+  // layer attached, is what says the shell's pane has drawn.
+  await page.locator('.terminal-pane.active .xterm-screen canvas').first().waitFor();
 };
 
 // What a case's window lists: this view, and the workspace whose machine a file is read on.
@@ -74,6 +76,31 @@ test('a previewed page is rendered, and a file it cannot read says so', { timeou
   // A file with nothing to show keeps the tab readable rather than drawing nonsense.
   await send(page, { type: 'file', machine, path: binary });
   await panel(page).locator('.preview-message').filter({ hasText: '这种文件没有预览' }).waitFor();
+  assert.deepEqual(errors, []);
+}));
+
+test('a file that cannot be read says so in the window corner and the plugin log', { timeout: 180000 }, () => withWindow('wangcai-preview-read-error', lists, async ({ home, page, errors }) => {
+  await openPreview(page);
+  const missing = join(home, 'missing.md');
+  await send(page, { type: 'file', machine, path: missing });
+  // The read failure is a card in the window's corner, not a bar in the tab.
+  const card = page.locator('.notification.error').first();
+  await card.waitFor();
+  // The card names its plugin above the message; the log holds the message alone.
+  const message = await card.locator('.notification-text').innerText();
+  assert.ok(message.length > 0);
+  assert.equal(await panel(page).locator('[role=alert]').count(), 0);
+  // The tab keeps a small lasting mark of the failure, not the loading placeholder and not a bar of error text.
+  const cue = panel(page).locator('.preview-message').filter({ hasText: '读取失败' });
+  await cue.waitFor();
+  assert.equal(await panel(page).locator('.preview-message').filter({ hasText: '正在读取…' }).count(), 0);
+  // The corner card leaves on its own after a few seconds; the mark in the tab stays, so the failure is not
+  // mistaken for a read still underway once the card is gone.
+  await card.waitFor({ state: 'hidden' });
+  await cue.waitFor();
+  // notify writes the plugin's log as well, so the same line is in the log file.
+  const log = readFileSync(join(home, '.local/share/wangcai/logs/preview.log'), 'utf8');
+  assert.ok(log.includes(`[error] ${message}`));
   assert.deepEqual(errors, []);
 }));
 

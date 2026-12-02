@@ -13,8 +13,8 @@ let font: Font;
 let activeWorkspaceId: string | undefined;
 let context: UiContext;
 
-// The file another plugin sent, and what reading it gave back.
-type Shown = { file?: FileClick; text?: string; error?: string };
+// The file another plugin sent, what reading it gave back, and whether that read failed.
+type Shown = { file?: FileClick; text?: string; failed?: boolean };
 // One tab's worth of state: what it shows, which files it has shown in the order it showed them and where in that list
 // it stands, how it is drawn, and the name it watches files by. A window keeps one tab per workspace, so this is what a
 // workspace's preview has of its own.
@@ -47,8 +47,11 @@ const read = async (tab: Tab) => {
   }
   // A read that answered after the tab moved on to another file says nothing about the file on show.
   if (tab.shown.file !== file) return;
+  if (error) context.notify.error(error);
   tab.shown.text = text;
-  tab.shown.error = error;
+  // The corner card leaves after a few seconds; the tab keeps a small mark of the failure so an empty page is not
+  // mistaken for one still being read.
+  tab.shown.failed = Boolean(error);
   tab.paint();
 };
 
@@ -66,7 +69,7 @@ const watch = (holder: string, file?: FileClick) => {
 const show = (tab: Tab, file: FileClick) => {
   tab.shown.file = file;
   tab.shown.text = undefined;
-  tab.shown.error = '';
+  tab.shown.failed = false;
   tab.paint();
   if (kindOf(file.path) === 'other') {
     watch(tab.holder);
@@ -201,10 +204,9 @@ function Page({ shown, back, forward, follow }: { shown: Shown; back?: () => voi
   const kind = file && kindOf(file.path);
   return <section className="preview" aria-label={identity.title} style={{ fontFamily: font.family, fontSize: font.size }}>
     <Header file={file} back={back} forward={forward} />
-    {shown.error ? <div className="preview-message" role="alert">{shown.error}</div>
-      : !file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
+    {!file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
       : kind === 'other' ? <div className="preview-message">{noPreview}</div>
-      : shown.text === undefined ? <div className="preview-message">正在读取…</div>
+      : shown.text === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
       : kind === 'image' ? <div className="preview-image"><img src={shown.text} alt={file.path} /></div>
       : kind === 'markdown' ? <MarkdownPage text={shown.text} onLink={follow} />
       : <HtmlFrame text={shown.text} />}
