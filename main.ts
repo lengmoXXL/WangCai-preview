@@ -1,6 +1,6 @@
 import type { MachineConnection } from '@lengmoxxl/sdk';
 import type { MainContext } from '@lengmoxxl/sdk/channel';
-import { imageMime, machineKey, noPreview, type FileClick } from './shared';
+import { machineKey, pieceSize, type FileClick } from './shared';
 
 // The font init.ts may set, which reaches the text this page draws. An HTML page is a document of Core's own, so it
 // keeps Core's font.
@@ -36,18 +36,12 @@ export function activate(context: MainContext) {
     }
   };
 
-  // A picture crosses the channel as a data URL, which the renderer draws as it is; anything else is its text, and a
-  // file that is neither is one this plugin cannot draw.
-  const stopRead = context.ui.handle('read', ({ machine, path }: { machine: FileClick['machine']; path: string }) =>
+  // The renderer keeps asking for the next piece until one comes back short.
+  const stopRead = context.ui.handle('read', ({ machine, path, index }: { machine: FileClick['machine']; path: string; index: number }) =>
     withConnection(machine, async (connection) => {
-      const bytes = await connection.fs.readFile(path);
-      const image = imageMime(path);
-      if (image) return `data:${image};base64,${Buffer.from(bytes).toString('base64')}`;
-      try {
-        return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      } catch {
-        throw new Error(noPreview);
-      }
+      const piece = await connection.subprocess.exec('dd', [`if=${path}`, `bs=${pieceSize}`, `skip=${index}`, 'count=1'], { cwd: '/' });
+      if (piece.code !== 0) throw new Error(Buffer.from(piece.stderr).toString().trim() || `dd failed (${piece.code})`);
+      return piece.stdout;
     }));
 
   // One watch per holder, and each preview tab has one: what a tab watched before is given up as it starts watching

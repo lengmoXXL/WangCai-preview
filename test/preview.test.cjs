@@ -44,6 +44,22 @@ const openPreview = async (page) => {
 // A one-pixel PNG, which is all a case needs to see the picture path work.
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 
+// A 24-bit picture of 2400 by 2500 pixels, which is 18 MB and so past the 16 MiB a file read whole may be.
+const largePicture = () => {
+  const width = 2400, height = 2500, pixels = Buffer.alloc(width * height * 3);
+  const header = Buffer.alloc(54);
+  header.write('BM', 0);
+  header.writeUInt32LE(54 + pixels.length, 2);
+  header.writeUInt32LE(54, 10);
+  header.writeUInt32LE(40, 14);
+  header.writeInt32LE(width, 18);
+  header.writeInt32LE(height, 22);
+  header.writeUInt16LE(1, 26);
+  header.writeUInt16LE(24, 28);
+  header.writeUInt32LE(pixels.length, 34);
+  return Buffer.concat([header, pixels]);
+};
+
 test('a previewed picture is drawn as it is, and read again when the file changes', { timeout: 180000 }, () => withWindow('wangcai-preview-image', lists, async ({ home, page, errors }) => {
   const picture = join(home, 'photo.png');
   writeFileSync(picture, png);
@@ -61,6 +77,21 @@ test('a previewed picture is drawn as it is, and read again when the file change
   const before = await image.getAttribute('src');
   writeFileSync(picture, Buffer.concat([png, Buffer.from('\n')]));
   await until(async () => (await image.getAttribute('src')) !== before);
+  assert.deepEqual(errors, []);
+}));
+
+test('a file past 16 MiB is drawn: a picture as the browser decodes it, a page as its text', { timeout: 180000 }, () => withWindow('wangcai-preview-large', lists, async ({ home, page, errors }) => {
+  const picture = join(home, 'large.bmp');
+  writeFileSync(picture, largePicture());
+  const html = join(home, 'large.html');
+  writeFileSync(html, `<!doctype html><html><body><h1>Large title</h1><!--${'x'.repeat(17 * 1024 * 1024)}--></body></html>`);
+  await openPreview(page);
+  await send(page, { type: 'file', machine, path: picture });
+  const image = panel(page).locator('.preview-image img');
+  await image.waitFor();
+  assert.equal(await image.evaluate((element) => element.naturalWidth), 2400);
+  await send(page, { type: 'file', machine, path: html });
+  await panel(page).locator('.preview-frame').contentFrame().getByRole('heading', { name: 'Large title' }).waitFor();
   assert.deepEqual(errors, []);
 }));
 

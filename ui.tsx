@@ -4,7 +4,7 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
-import { kindOf, machineKey, noPreview, type FileClick, type Font } from './shared';
+import { imageMime, kindOf, machineKey, noPreview, pieceSize, type FileClick, type Font } from './shared';
 import './style.css';
 
 // The page Core serves for an HTML preview, which asks for its content and is handed it as a message.
@@ -41,7 +41,27 @@ const read = async (tab: Tab) => {
   let text: string | undefined;
   let error = '';
   try {
-    text = await context.ui.request<string>('read', { machine: file.machine, path: file.path });
+    const pieces: Uint8Array<ArrayBuffer>[] = [];
+    for (let index = 0; ; index++) {
+      const piece = await context.ui.request<Uint8Array<ArrayBuffer>>('read', { machine: file.machine, path: file.path, index });
+      pieces.push(piece);
+      if (piece.length < pieceSize) break;
+    }
+    const mime = imageMime(file.path);
+    if (mime) {
+      // The browser encodes the pieces as the data URL a page may draw: its policy allows no blob: image.
+      text = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(new Blob(pieces, { type: mime }));
+      });
+    } else {
+      // Decoded as one stream, since a character may straddle two pieces; what is not UTF-8 is still one this view cannot draw.
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      try { text = pieces.map((piece, at) => decoder.decode(piece, { stream: at < pieces.length - 1 })).join(''); }
+      catch { throw new Error(noPreview); }
+    }
   } catch (problem) {
     error = (problem as Error).message;
   }

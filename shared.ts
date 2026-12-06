@@ -6,6 +6,9 @@ export type Font = { family: string; size: number };
 
 // What this plugin says about a file it has no view for, in the page and in the answer to reading one.
 export const noPreview = '这种文件没有预览';
+// A file is read a piece at a time, each piece the output of one command: the node reads a whole file only up to 16 MiB,
+// and takes a command's output only up to 8 MiB.
+export const pieceSize = 4 * 1024 * 1024;
 
 // The identity of a machine: the id, plus the host that tells two machines with one id apart.
 export const machineKey = (machine: FileClick['machine']) => `${machine.id}|${machine.host ?? ''}`;
