@@ -12,27 +12,20 @@ export const config = {
 };
 
 export function activate(context: MainContext) {
-  const pending = new Set<AbortController>();
-  const connections = new Set<MachineConnection>();
+  const lifetime = new AbortController();
+  const connections = new Set<() => void>();
 
-  // One request runs on its own connection to a machine, closed again at the end unless the body keeps it: a holder
-  // that watches a file holds its connection for as long as it watches.
-  const withConnection = async <T>(machine: FileClick['machine'], body: (connection: MachineConnection, keep: () => void) => Promise<T>): Promise<T> => {
-    const controller = new AbortController();
-    pending.add(controller);
-    let connection: MachineConnection | undefined;
+  const withConnection = async <T>(machine: FileClick['machine'], run: (connection: MachineConnection, keep: () => () => void) => Promise<T>) => {
+    // Each attempt gets a signal so the SDK's listener follows the lifetime of that attempt.
+    const connection = await context.connect(machine, AbortSignal.any([lifetime.signal]));
+    const release = () => { if (connections.delete(release)) connection.disconnect(); };
+    connections.add(release);
     let kept = false;
     try {
-      connection = await context.connect(machine, controller.signal);
-      controller.signal.throwIfAborted();
-      connections.add(connection);
-      return await body(connection, () => { kept = true; });
+      lifetime.signal.throwIfAborted();
+      return await run(connection, () => { kept = true; return release; });
     } finally {
-      if (!kept && connection) {
-        connection.disconnect();
-        connections.delete(connection);
-      }
-      pending.delete(controller);
+      if (!kept) release();
     }
   };
 
@@ -44,38 +37,38 @@ export function activate(context: MainContext) {
       return piece.stdout;
     }));
 
-  // One watch per holder, and each preview tab has one: what a tab watched before is given up as it starts watching
-  // what it shows now, so a file that changes after it was replaced publishes nothing.
-  const watchers = new Map<string, { key: string; connection: MachineConnection; close: () => void }>();
-  const asked = new Map<string, string>();
-  const giveUp = (holder: string) => {
-    const previous = watchers.get(holder);
-    if (!previous) return;
-    previous.close();
-    previous.connection.disconnect();
-    connections.delete(previous.connection);
+  type Watch = { key: string; close?: () => void };
+  const watchers = new Map<string, Watch>();
+  const stopWatching = (holder: string) => {
+    const watch = watchers.get(holder);
     watchers.delete(holder);
+    watch?.close?.();
   };
   const stopWatch = context.ui.handle('watch', async ({ holder, machine, path }: { holder: string; machine?: FileClick['machine']; path?: string }) => {
     if (machine === undefined || path === undefined) {
-      asked.delete(holder);
-      giveUp(holder);
+      stopWatching(holder);
       return;
     }
     const key = `${machineKey(machine)}|${path}`;
+    // Commands can repeat a watch request with the same holder while it is still connecting.
     if (watchers.get(holder)?.key === key) return;
-    asked.set(holder, key);
-    giveUp(holder);
-    await withConnection(machine, async (connection, keep) => {
-      const close = await connection.fs.watch(path, {}, () => context.ui.publish('changed', path)).catch(() => undefined);
-      // A later request from the same holder took the set over while this one was connecting.
-      if (!close || asked.get(holder) !== key || watchers.has(holder)) {
-        close?.();
-        return;
-      }
-      keep();
-      watchers.set(holder, { key, connection, close });
-    });
+    stopWatching(holder);
+    const watch: Watch = { key };
+    watchers.set(holder, watch);
+    try {
+      await withConnection(machine, async (connection, keep) => {
+        if (watchers.get(holder) !== watch) return;
+        const stop = await connection.fs.watch(path, {}, () => {
+          if (watchers.get(holder) === watch) context.ui.publish('changed', holder);
+        }).catch(() => undefined);
+        if (!stop) return;
+        if (watchers.get(holder) !== watch) { stop(); return; }
+        const release = keep();
+        watch.close = () => { try { stop(); } finally { release(); } };
+      });
+    } finally {
+      if (!watch.close && watchers.get(holder) === watch) watchers.delete(holder);
+    }
   });
 
   // Where a link in a page lands: whether the path names a directory, which decides who opens it, or null when
@@ -87,8 +80,8 @@ export function activate(context: MainContext) {
     stopRead();
     stopWatch();
     stopStat();
-    for (const controller of pending) controller.abort();
-    for (const holder of [...watchers.keys()]) giveUp(holder);
-    for (const connection of connections) connection.disconnect();
+    lifetime.abort();
+    for (const holder of watchers.keys()) stopWatching(holder);
+    for (const release of connections) release();
   };
 }

@@ -110,6 +110,21 @@ test('a previewed page is rendered, and a file it cannot read says so', { timeou
   assert.deepEqual(errors, []);
 }));
 
+test('a preview opened before creating a workspace receives files in that workspace', { timeout: 180000 }, () => withWindow('wangcai-preview-rebound', lists, async ({ home, page, errors }) => {
+  const path = join(home, 'notes.md');
+  writeFileSync(path, '# Workspace notes\n');
+  const picker = page.getByRole('button', { name: '新建侧栏标签页' });
+  if (!(await picker.isVisible())) await page.getByRole('button', { name: '切换右侧栏' }).click();
+  await picker.click();
+  await page.locator('#view-menu').getByRole('button', { name: '预览', exact: true }).click();
+  await panel(page).locator('.preview-path').waitFor();
+  await createWorkspace(page);
+  await send(page, { type: 'file', machine, path });
+  await panel(page).getByRole('heading', { name: 'Workspace notes' }).waitFor();
+  assert.equal(await panel(page).locator('.preview-path').inputValue(), path);
+  assert.deepEqual(errors, []);
+}));
+
 test('a file that cannot be read says so in the window corner and the plugin log', { timeout: 180000 }, () => withWindow('wangcai-preview-read-error', lists, async ({ home, page, errors }) => {
   await openPreview(page);
   const missing = join(home, 'missing.md');
