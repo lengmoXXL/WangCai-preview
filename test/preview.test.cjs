@@ -110,15 +110,15 @@ test('a previewed page is rendered, and a file it cannot read says so', { timeou
   assert.deepEqual(errors, []);
 }));
 
-test('a preview opened before creating a workspace receives files in that workspace', { timeout: 180000 }, () => withWindow('wangcai-preview-rebound', lists, async ({ home, page, errors }) => {
+test('a preview tab waits for a workspace before appearing, then receives files in that workspace', { timeout: 180000 }, () => withWindow('wangcai-preview-rebound', lists, async ({ home, page, errors }) => {
   const path = join(home, 'notes.md');
   writeFileSync(path, '# Workspace notes\n');
-  const picker = page.getByRole('button', { name: '新建侧栏标签页' });
-  if (!(await picker.isVisible())) await page.getByRole('button', { name: '切换右侧栏' }).click();
-  await picker.click();
-  await page.locator('#view-menu').getByRole('button', { name: '预览', exact: true }).click();
-  await panel(page).locator('.preview-path').waitFor();
+  await page.locator('.workspaces').waitFor();
+  assert.equal(await page.locator('.sidebar-tab').count(), 0, 'no workspace draws no tabs');
+  assert.equal(await page.locator('.sidebar-right').isVisible(), false, 'and hides the sidebar');
   await createWorkspace(page);
+  await showView(page);
+  await panel(page).locator('.preview-path').waitFor();
   await send(page, { type: 'file', machine, path });
   await panel(page).getByRole('heading', { name: 'Workspace notes' }).waitFor();
   assert.equal(await panel(page).locator('.preview-path').inputValue(), path);
@@ -204,14 +204,16 @@ test('a window with two workspaces keeps a preview of its own in each', { timeou
   await openWith(first);
   await openWith(second);
   assert.deepEqual(await paths(), [first, second]);
-  // A file that changes is read again by the tab showing it, whichever workspace that tab belongs to. The panels are
-  // read as text, since the one in the workspace behind is hidden and has no place in the accessibility tree.
+  // A file that changes is read again by the content showing it, whichever workspace that content belongs to. The
+  // panels are read as text, since the one in the workspace behind is hidden and has no place in the accessibility tree.
   const pages = () => panel(page).locator('.preview-markdown').allInnerTexts();
   writeFileSync(first, '# First page again\n\nfirst-body\n');
   await until(async () => (await pages()).some((text) => text.includes('First page again')));
-  // And closing one tab leaves the other watching.
-  await page.getByRole('button', { name: '关闭 预览', exact: true }).click();
+  // And closing the workspace in front drops its content while leaving the other workspace watching.
+  await page.locator('.workspace[aria-selected=true]').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '关闭工作区', exact: true }).click();
   await until(async () => (await paths()).length === 1);
+  assert.deepEqual(await paths(), [first]);
   writeFileSync(first, '# First page a third time\n\nfirst-body\n');
   await until(async () => (await pages()).some((text) => text.includes('First page a third time')));
   assert.deepEqual(errors, []);
