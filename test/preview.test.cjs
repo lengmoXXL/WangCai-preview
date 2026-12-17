@@ -27,12 +27,12 @@ const createWorkspace = async (page) => {
 const lists = { workspaces: ['terminal-agent'], tabs: ['preview'] };
 
 const machine = { id: 'local', name: '本机' };
-const send = (page, file) => page.evaluate((value) => window.wangcai.call('publish', 'preview:open', value), file);
+const send = (page, file) => page.evaluate((value) => window.wangcai.call('publish', 'preview:open', value, 'window'), file);
 
 const panel = (page) => page.locator('.sidebar-panel[data-plugin=preview]');
 
 // Opening the tab is Core's to do, since Core draws it.
-const showView = (page) => page.evaluate(() => window.wangcai.call('publish', 'core:show-view', { plugin: 'preview' }));
+const showView = (page) => page.evaluate(() => window.wangcai.call('publish', 'core:show-view', { plugin: 'preview' }, 'window'));
 
 // The workspace the window needs, and the tab opened on it.
 const openPreview = async (page) => {
@@ -268,10 +268,10 @@ test('a link this view does not draw is handed to the plugin that does', { timeo
   writeFileSync(written, '# Out title\n\n[folder](sub/)\n\n[code](./code.ts)\n');
   await openPreview(page);
   // What the plugins that draw a directory and a source file are told, in the order the clicks tell them.
-  await page.evaluate(() => {
+  await page.evaluate((topic) => {
     window.clicks = [];
-    window.wangcai.subscribe('onclick', (file) => window.clicks.push({ type: file.type, path: file.path }));
-  });
+    window.wangcai.subscribe(topic, (file) => window.clicks.push({ type: file.type, path: file.path }));
+  }, '\u001fwindow:onclick');
   await send(page, { type: 'file', machine, path: written });
   await panel(page).getByRole('heading', { name: 'Out title' }).waitFor();
   await panel(page).getByRole('link', { name: 'folder' }).click();

@@ -13,7 +13,7 @@ const file = (path, host = 'one') => ({ type: 'file', path, machine: { id: 'remo
 const settled = () => new Promise(setImmediate);
 
 const preview = (t, { watchReady } = {}) => {
-  const handlers = new Map(), global = new Map(), topics = new Map(), tabs = new Map();
+  const handlers = new Map(), global = new Map(), windowTopics = new Map(), topics = new Map(), tabs = new Map();
   const reads = [], watches = [], stats = [], notices = [], clicks = [];
   const main = activate({
     ui: {
@@ -56,6 +56,10 @@ const preview = (t, { watchReady } = {}) => {
     },
     global: {
       subscribe(name, fn) { global.set(name, fn); return () => global.delete(name); },
+      async publish() {},
+    },
+    window: {
+      subscribe(name, fn) { windowTopics.set(name, fn); return () => windowTopics.delete(name); },
       async publish(name, data) { if (name === 'onclick') clicks.push(data); },
     },
     host: {
@@ -82,7 +86,7 @@ const preview = (t, { watchReady } = {}) => {
       module.exports.open(context);
       return tabs.get(workspaceId);
     },
-    send: (file) => global.get('preview:open')(file),
+    send: (file) => windowTopics.get('preview:open')(file),
     finish(index, text) { reads[index].response.resolve({ code: 0, stdout: Buffer.from(text) }); },
   };
 };

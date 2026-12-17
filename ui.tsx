@@ -152,7 +152,7 @@ const follow = async (tab: Tab, href: string) => {
   const directory = await context.ui.request<boolean | null>('stat', { machine: page.machine, path }).catch(() => null);
   // Revisiting the same path still invalidates a link from the previous visit.
   if (tab.visit !== source) return;
-  void context.global.publish('onclick', { ...file, type: directory === true ? 'directory' : 'file' });
+  void context.window.publish('onclick', { ...file, type: directory === true ? 'directory' : 'file' });
 };
 
 const receive = (file: FileClick) => {
@@ -160,7 +160,7 @@ const receive = (file: FileClick) => {
   const tab = tabs.get(key);
   if (tab) visit(tab, file);
   else waiting.set(key, file);
-  void context.global.publish('core:show-view', { plugin: identity.id });
+  void context.window.publish('core:show-view', { plugin: identity.id });
 };
 
 export function open(scope: UiContext, record?: TabRecord) {
@@ -323,7 +323,7 @@ export function mount(_container: HTMLElement, ui: UiContext) {
     for (const pending of waiting.keys()) if (pending !== key) waiting.delete(pending);
   });
   void ui.global.publish('workspace:query', null);
-  const offOpen = ui.global.subscribe<FileClick>('preview:open', receive);
+  const offOpen = ui.window.subscribe<FileClick>('preview:open', receive);
   const offChanged = ui.ui.subscribe<string>('changed', (holder) => {
     for (const tab of tabs.values()) {
       const visit = tab.visit;
