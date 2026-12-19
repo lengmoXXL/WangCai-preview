@@ -219,15 +219,24 @@ test('a window with two workspaces keeps a preview of its own in each', { timeou
   assert.deepEqual(errors, []);
 }));
 
-test('a page of its own is shown again when the file changes', { timeout: 180000 }, () => withWindow('wangcai-preview-html-watch', lists, async ({ home, page, errors }) => {
+test('a page of its own is shown again where it was when the file changes', { timeout: 180000 }, () => withWindow('wangcai-preview-html-watch', lists, async ({ home, page, errors }) => {
   const html = join(home, 'page.html');
-  writeFileSync(html, '<!doctype html><html><body><h1>First title</h1></body></html>');
+  const written = (title, height = 4000) => `<!doctype html><html><body><h1>${title}</h1><div style="height:${height}px"></div></body></html>`;
+  writeFileSync(html, written('First title'));
   await openPreview(page);
   await send(page, { type: 'file', machine, path: html });
   const frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'First title' }).waitFor();
-  writeFileSync(html, '<!doctype html><html><body><h1>Second title</h1></body></html>');
+  await frame.locator('html').evaluate(() => scrollTo(0, 600));
+  writeFileSync(html, written('Second title'));
   await frame.getByRole('heading', { name: 'Second title' }).waitFor();
+  assert.equal(await frame.locator('html').evaluate(() => scrollY), 600);
+  writeFileSync(html, written('Short title', 0));
+  await frame.getByRole('heading', { name: 'Short title' }).waitFor();
+  assert.equal(await frame.locator('html').evaluate(() => scrollY), 0);
+  writeFileSync(html, written('Tall title'));
+  await frame.getByRole('heading', { name: 'Tall title' }).waitFor();
+  assert.equal(await frame.locator('html').evaluate(() => scrollY), 0);
   assert.deepEqual(errors, []);
 }));
 

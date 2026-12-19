@@ -318,23 +318,56 @@ function MarkdownPage({ text, onLink }: { text: string; onLink: LinkClick }) {
   </div>;
 }
 
+type ScrollPosition = { x: number; y: number };
+const scrollMessage = '__wangcaiPreviewScroll';
+const scrollToMessage = '__wangcaiPreviewScrollTo';
+// Reports the page's scroll position to the tab, and puts a refreshed document back where the old one was.
+const scrollTracker = `<script>(() => {
+  let restored = false;
+  const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY, restored } }, '*');
+  window.addEventListener('scroll', report, { passive: true });
+  window.addEventListener('message', (event) => {
+    const at = event.data && event.data[${JSON.stringify(scrollToMessage)}];
+    if (!at) return;
+    restored = true;
+    window.scrollTo({ left: at.x, top: at.y, behavior: 'instant' });
+    requestAnimationFrame(() => { window.scrollTo({ left: at.x, top: at.y, behavior: 'instant' }); report(); });
+  });
+  report();
+  document.currentScript?.remove();
+})();</script>`;
+
 // The document asks for its content once, when it loads, so a changed page needs a document of its own.
 // The listener goes in before the frame loads, which is when the document asks for what to show.
-function HtmlFrameLayer({ text, className, onReady }: { text: string; className: string; onReady?: () => void }) {
+function HtmlFrameLayer({ text, className, scroll, shown, onReady }: {
+  text: string;
+  className: string;
+  scroll: { current: ScrollPosition };
+  shown: boolean;
+  onReady?: () => void;
+}) {
   const frame = useRef<HTMLIFrameElement>(null);
   const ready = useRef(onReady);
+  const tracking = useRef(shown);
   useLayoutEffect(() => { ready.current = onReady; }, [onReady]);
+  useLayoutEffect(() => { tracking.current = shown; }, [shown]);
   useLayoutEffect(() => {
     let delivered = false;
     let first = 0, second = 0;
     const deliver = (event: MessageEvent) => {
       const target = frame.current?.contentWindow;
-      if (!target || event.data !== preview.message || event.source !== target) return;
-      target.postMessage(text, '*');
-      if (delivered) return;
-      delivered = true;
-      // Give the frame two paints with its document before uncovering it.
-      first = requestAnimationFrame(() => { second = requestAnimationFrame(() => ready.current?.()); });
+      if (!target || event.source !== target) return;
+      if (event.data === preview.message) {
+        target.postMessage(text + scrollTracker, '*');
+        if (!tracking.current) target.postMessage({ [scrollToMessage]: scroll.current }, '*');
+        if (delivered) return;
+        delivered = true;
+        // Give the frame two paints with its document before uncovering it.
+        first = requestAnimationFrame(() => { second = requestAnimationFrame(() => ready.current?.()); });
+        return;
+      }
+      const at = event.data?.[scrollMessage] as (ScrollPosition & { restored: boolean }) | undefined;
+      if (at && typeof at.x === 'number' && typeof at.y === 'number' && (tracking.current || at.restored)) scroll.current = at;
     };
     addEventListener('message', deliver);
     return () => {
@@ -352,6 +385,7 @@ type Layer = { id: number; text: string };
 // goes empty between the two documents.
 function HtmlFrame({ text }: { text: string }) {
   const sequence = useRef(0);
+  const scroll = useRef<ScrollPosition>({ x: 0, y: 0 });
   const [frames, setFrames] = useState<{ shown: Layer; next: Layer | null }>(() => ({ shown: { id: 0, text }, next: null }));
   useEffect(() => {
     const id = ++sequence.current;
@@ -362,8 +396,8 @@ function HtmlFrame({ text }: { text: string }) {
   }, [text]);
   const commit = (id: number) => setFrames((state) => state.next?.id === id ? { shown: state.next, next: null } : state);
   return <div className="preview-frames">
-    {frames.next && <HtmlFrameLayer key={frames.next.id} text={frames.next.text} className="preview-frame-next" onReady={() => commit(frames.next!.id)} />}
-    <HtmlFrameLayer key={frames.shown.id} text={frames.shown.text} className={frames.next ? 'preview-frame preview-frame-old' : 'preview-frame'} />
+    {frames.next && <HtmlFrameLayer key={frames.next.id} text={frames.next.text} className="preview-frame-next" scroll={scroll} shown={false} onReady={() => commit(frames.next!.id)} />}
+    <HtmlFrameLayer key={frames.shown.id} text={frames.shown.text} className={frames.next ? 'preview-frame preview-frame-old' : 'preview-frame'} scroll={scroll} shown />
   </div>;
 }
 
