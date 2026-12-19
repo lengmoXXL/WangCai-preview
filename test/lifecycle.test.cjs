@@ -11,6 +11,8 @@ const { outputFiles: [renderer] } = buildSync({
 
 const file = (path, host = 'one') => ({ type: 'file', path, machine: { id: 'remote', host } });
 const settled = () => new Promise(setImmediate);
+// A watched change waits out the burst a save makes before it is read.
+const quiet = async (watch) => { watch.change(); await new Promise(resolve => setTimeout(resolve, 120)); await settled(); };
 
 const preview = (t, { watchReady } = {}) => {
   const handlers = new Map(), global = new Map(), windowTopics = new Map(), topics = new Map(), tabs = new Map();
@@ -47,7 +49,7 @@ const preview = (t, { watchReady } = {}) => {
   });
   const module = { exports: {} };
   new Function('require', 'module', 'exports', renderer.text)(name => name === 'react-dom/client' ? {
-    createRoot: (tab) => ({ render: ({ props }) => { tab.props = { ...props, shown: { ...props.shown } }; }, unmount() {} }),
+    createRoot: (tab) => ({ render: ({ props }) => { tab.renders = (tab.renders ?? 0) + 1; tab.props = { ...props, shown: { ...props.shown } }; }, unmount() {} }),
   } : require(name), module, module.exports);
   const context = {
     ui: {
@@ -96,8 +98,7 @@ test('a second refresh cannot be overwritten by the first read of the same file'
   const tab = app.open('workspace');
   app.send(file('/notes.md'));
   await settled();
-  app.watches[0].change();
-  await settled();
+  await quiet(app.watches[0]);
   app.finish(1, 'new');
   await settled();
   app.finish(0, 'old');
@@ -120,8 +121,7 @@ test('returning to a file still loading starts a new read, and closing drops lat
   await settled();
   assert.equal(tab.props.shown.text, 'new first');
 
-  app.watches.at(-1).change();
-  await settled();
+  await quiet(app.watches.at(-1));
   tab.close();
   app.reads.at(-1).response.reject(new Error('disconnected'));
   await settled();
@@ -137,14 +137,12 @@ test('a watch is scoped to the file and tab that requested it', async (t) => {
   app.open('second');
   app.send(file('/notes.md', 'two'));
   await settled();
-  app.watches[0].change();
-  await settled();
+  await quiet(app.watches[0]);
   assert.deepEqual(app.reads.map(read => read.machine.host), ['one', 'two', 'one']);
 
   app.send(file('/other.md', 'two'));
   await settled();
-  app.watches[1].change();
-  await settled();
+  await quiet(app.watches[1]);
   assert.equal(app.reads.length, 4);
 });
 
@@ -168,4 +166,22 @@ test('closing a preview releases a watch still connecting and discards a pending
   assert.equal(app.reads.length, 1);
   assert.equal(app.watches[0].closed, true);
   assert.equal(app.watches[0].connection.disconnects, 1);
+});
+
+test('a burst of changes is read once, and unchanged content leaves the page as it was', async (t) => {
+  const app = preview(t);
+  const tab = app.open('workspace');
+  app.send(file('/notes.md'));
+  await settled();
+  app.finish(0, '# Same');
+  await settled();
+  const painted = tab.renders;
+  app.watches[0].change();
+  app.watches[0].change();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await settled();
+  assert.equal(app.reads.length, 2);
+  app.finish(1, '# Same');
+  await settled();
+  assert.equal(tab.renders, painted);
 });

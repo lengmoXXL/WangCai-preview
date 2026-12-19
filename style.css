@@ -46,4 +46,8 @@
 .preview-divider:hover::before, .preview-divider:focus-visible::before { background: var(--wc-accent); }
 .preview-divider:focus-visible { outline: none; }
 
-.preview-frame { flex: 1; min-height: 0; border: 0; }
+/* Two documents can share the pane while a changed page loads: the old one stays on screen over the one being prepared. */
+.preview-frames { flex: 1; min-height: 0; position: relative; display: flex; }
+.preview-frame, .preview-frame-next { flex: 1; min-height: 0; width: 100%; height: 100%; border: 0; }
+.preview-frame-old { position: absolute; inset: 0; }
+.preview-frame-next { opacity: 0; pointer-events: none; }

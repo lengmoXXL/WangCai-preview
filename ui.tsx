@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client';
-import { useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
@@ -17,6 +17,7 @@ type Visit = {
   file: FileClick;
   holder?: string;
   reading?: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
   result?: { text: string } | { failed: true };
 };
 type Tab = {
@@ -59,9 +60,11 @@ const readText = async ({ machine, path }: FileClick, signal: AbortSignal) => {
 const refresh = async (tab: Tab, visit: Visit) => {
   visit.reading?.abort();
   const reading = visit.reading = new AbortController();
+  let same = false;
   try {
     const text = await readText(visit.file, reading.signal);
     if (reading.signal.aborted) return;
+    same = visit.result !== undefined && 'text' in visit.result && visit.result.text === text;
     visit.result = { text };
   } catch (problem) {
     if (reading.signal.aborted) return;
@@ -69,7 +72,17 @@ const refresh = async (tab: Tab, visit: Visit) => {
     visit.result = { failed: true };
   }
   visit.reading = undefined;
-  tab.paint();
+  if (!same) tab.paint();
+};
+
+// A save reaches a file in more than one event (truncate, write, rename), so changes wait out the burst before a read.
+const watchDelay = 80;
+const scheduleRefresh = (tab: Tab, visit: Visit) => {
+  clearTimeout(visit.timer);
+  visit.timer = setTimeout(() => {
+    visit.timer = undefined;
+    void refresh(tab, visit);
+  }, watchDelay);
 };
 
 // A tab can open before any workspace is selected.
@@ -82,6 +95,7 @@ const watch = (holder: string, file?: FileClick) => {
 const stopShowing = (tab: Tab) => {
   const visit = tab.visit;
   tab.visit = undefined;
+  clearTimeout(visit?.timer);
   visit?.reading?.abort();
   if (visit?.holder) watch(visit.holder);
 };
@@ -211,10 +225,25 @@ function Page({ shown, back, forward, follow }: { shown: Shown; back?: () => voi
     {!file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
       : kind === 'other' ? <div className="preview-message">{noPreview}</div>
       : shown.text === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
-      : kind === 'image' ? <div className="preview-image"><img src={shown.text} alt={file.path} /></div>
+      : kind === 'image' ? <div className="preview-image"><ImagePage src={shown.text} alt={file.path} /></div>
       : kind === 'markdown' ? <MarkdownPage text={shown.text} onLink={follow} />
       : <HtmlFrame text={shown.text} />}
   </section>;
+}
+
+// A changed picture is decoded before it replaces the one on screen, so the old picture stays up until the new one can paint.
+function ImagePage({ src, alt }: { src: string; alt: string }) {
+  const [shown, setShown] = useState(src);
+  useEffect(() => {
+    if (src === shown) return;
+    let live = true;
+    const image = new Image();
+    image.src = src;
+    const show = () => { if (live) setShown(src); };
+    image.decode().then(show, show);
+    return () => { live = false; };
+  }, [src, shown]);
+  return <img src={shown} alt={alt} />;
 }
 
 // The width a page takes is kept as the share of the tab it filled, so a tab that is widened or narrowed later keeps the
@@ -289,20 +318,53 @@ function MarkdownPage({ text, onLink }: { text: string; onLink: LinkClick }) {
   </div>;
 }
 
+// The document asks for its content once, when it loads, so a changed page needs a document of its own.
 // The listener goes in before the frame loads, which is when the document asks for what to show.
-function HtmlFrame({ text }: { text: string }) {
+function HtmlFrameLayer({ text, className, onReady }: { text: string; className: string; onReady?: () => void }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const ready = useRef(onReady);
+  useLayoutEffect(() => { ready.current = onReady; }, [onReady]);
   useLayoutEffect(() => {
+    let delivered = false;
+    let first = 0, second = 0;
     const deliver = (event: MessageEvent) => {
       const target = frame.current?.contentWindow;
-      if (target && event.data === preview.message && event.source === target) target.postMessage(text, '*');
+      if (!target || event.data !== preview.message || event.source !== target) return;
+      target.postMessage(text, '*');
+      if (delivered) return;
+      delivered = true;
+      // Give the frame two paints with its document before uncovering it.
+      first = requestAnimationFrame(() => { second = requestAnimationFrame(() => ready.current?.()); });
     };
     addEventListener('message', deliver);
-    return () => removeEventListener('message', deliver);
+    return () => {
+      removeEventListener('message', deliver);
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
   }, [text]);
-  // The document asks for its content once, when it loads, so a changed page needs a document of its own: the text is
-  // what tells React the frame is a different one.
-  return <iframe key={text} className="preview-frame" ref={frame} title="HTML 预览" sandbox="allow-scripts" src={preview.url} />;
+  return <iframe className={className} ref={frame} title="HTML 预览" sandbox="allow-scripts" src={preview.url} />;
+}
+
+type Layer = { id: number; text: string };
+
+// A changed page is loaded in a frame behind the one on screen and swapped in once it has painted, so the pane never
+// goes empty between the two documents.
+function HtmlFrame({ text }: { text: string }) {
+  const sequence = useRef(0);
+  const [frames, setFrames] = useState<{ shown: Layer; next: Layer | null }>(() => ({ shown: { id: 0, text }, next: null }));
+  useEffect(() => {
+    const id = ++sequence.current;
+    setFrames((state) => {
+      if (text === state.shown.text) return state.next ? { shown: state.shown, next: null } : state;
+      return { shown: state.shown, next: { id, text } };
+    });
+  }, [text]);
+  const commit = (id: number) => setFrames((state) => state.next?.id === id ? { shown: state.next, next: null } : state);
+  return <div className="preview-frames">
+    {frames.next && <HtmlFrameLayer key={frames.next.id} text={frames.next.text} className="preview-frame-next" onReady={() => commit(frames.next!.id)} />}
+    <HtmlFrameLayer key={frames.shown.id} text={frames.shown.text} className={frames.next ? 'preview-frame preview-frame-old' : 'preview-frame'} />
+  </div>;
 }
 
 export function mount(_container: HTMLElement, ui: UiContext) {
@@ -327,7 +389,7 @@ export function mount(_container: HTMLElement, ui: UiContext) {
   const offChanged = ui.ui.subscribe<string>('changed', (holder) => {
     for (const tab of tabs.values()) {
       const visit = tab.visit;
-      if (visit?.holder === holder) { void refresh(tab, visit); break; }
+      if (visit?.holder === holder) { scheduleRefresh(tab, visit); break; }
     }
   });
   return () => { offWorkspace(); offOpen(); offChanged(); waiting.clear(); };
