@@ -228,9 +228,12 @@ test('a page of its own is shown again where it was when the file changes', { ti
   const frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'First title' }).waitFor();
   await frame.locator('html').evaluate(() => scrollTo(0, 600));
+  const font = await frame.locator('h1').evaluate((element) => getComputedStyle(element).fontFamily);
   writeFileSync(html, written('Second title'));
   await frame.getByRole('heading', { name: 'Second title' }).waitFor();
   assert.equal(await frame.locator('html').evaluate(() => scrollY), 600);
+  assert.equal(await frame.locator('h1').evaluate((element) => getComputedStyle(element).fontFamily), font);
+  assert.equal(await panel(page).locator('iframe').count(), 1);
   writeFileSync(html, written('Short title', 0));
   await frame.getByRole('heading', { name: 'Short title' }).waitFor();
   assert.equal(await frame.locator('html').evaluate(() => scrollY), 0);

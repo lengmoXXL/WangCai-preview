@@ -320,85 +320,136 @@ function MarkdownPage({ text, onLink }: { text: string; onLink: LinkClick }) {
 
 type ScrollPosition = { x: number; y: number };
 const scrollMessage = '__wangcaiPreviewScroll';
-const scrollToMessage = '__wangcaiPreviewScrollTo';
-// Reports the page's scroll position to the tab, and puts a refreshed document back where the old one was.
-const scrollTracker = `<script>(() => {
-  let restored = false;
-  const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY, restored } }, '*');
+const updateMessage = '__wangcaiPreviewUpdate';
+const readyMessage = '__wangcaiPreviewReady';
+const openMessage = '__wangcaiPreviewOpen';
+// Core's preview shell handles links on a freshly loaded document, but an in-place update replaces its listener.
+const linkTracker = `window.addEventListener('click', (click) => {
+    const node = click.composedPath().find((item) => item && /^(a|area)$/i.test(item.tagName ?? ''));
+    if (!node) return;
+    const href = (node.getAttribute('href') ?? node.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '').trim();
+    if (href.startsWith('#')) return;
+    click.preventDefault();
+    let address;
+    try { address = new URL(href, document.baseURI); } catch { return; }
+    if (address.protocol === 'http:' || address.protocol === 'https:') {
+      window.parent.postMessage({ ${JSON.stringify(openMessage)}: address.href }, '*');
+    }
+  }, true);`;
+// Reports the page's scroll position, keeps the preview shell's base font, and replaces the same frame's document when
+// the watched file changes.
+const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script>(() => {
+  const base = () => document.querySelector('style[data-wangcai-base]')
+    ?? (document.head?.firstElementChild?.tagName === 'STYLE' ? document.head.firstElementChild : null);
+  const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY } }, '*');
   window.addEventListener('scroll', report, { passive: true });
+  ${followLinks ? linkTracker : ''}
   window.addEventListener('message', (event) => {
-    const at = event.data && event.data[${JSON.stringify(scrollToMessage)}];
-    if (!at) return;
-    restored = true;
-    window.scrollTo({ left: at.x, top: at.y, behavior: 'instant' });
-    requestAnimationFrame(() => { window.scrollTo({ left: at.x, top: at.y, behavior: 'instant' }); report(); });
+    const next = event.source === window.parent && event.data && event.data[${JSON.stringify(updateMessage)}];
+    if (!next) return;
+    const css = base()?.sheet?.cssRules?.[0]?.cssText;
+    document.open();
+    document.write(next);
+    document.close();
+    if (!css || !document.head) return;
+    const style = document.createElement('style');
+    style.setAttribute('data-wangcai-base', '');
+    style.textContent = css;
+    document.head.prepend(style);
   });
-  report();
+  requestAnimationFrame(() => {
+    window.scrollTo({ left: ${x}, top: ${y}, behavior: 'instant' });
+    report();
+    requestAnimationFrame(() => {
+      base()?.setAttribute('data-wangcai-base', '');
+      window.parent.postMessage({ ${JSON.stringify(readyMessage)}: true }, '*');
+    });
+  });
   document.currentScript?.remove();
 })();</script>`;
 
-// The document asks for its content once, when it loads, so a changed page needs a document of its own.
-// The listener goes in before the frame loads, which is when the document asks for what to show.
-function HtmlFrameLayer({ text, className, scroll, shown, onReady }: {
-  text: string;
-  className: string;
-  scroll: { current: ScrollPosition };
-  shown: boolean;
-  onReady?: () => void;
-}) {
+// The document asks for its content once, when it loads; the listener goes in before the frame loads, which is when
+// the document asks for what to show.
+function HtmlFrame({ text }: { text: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const ready = useRef(onReady);
-  const tracking = useRef(shown);
-  useLayoutEffect(() => { ready.current = onReady; }, [onReady]);
-  useLayoutEffect(() => { tracking.current = shown; }, [shown]);
+  const scroll = useRef<ScrollPosition>({ x: 0, y: 0 });
+  const latest = useRef(text);
+  const sent = useRef<string | null>(null);
+  const shell = useRef(false);
+  const ready = useRef(false);
+  const readyEver = useRef(false);
+  const untracked = useRef(false);
+  const fallback = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [generation, setGeneration] = useState(0);
+
+  const arm = () => {
+    clearTimeout(fallback.current);
+    // A page whose CSP blocks the tracker never reports ready; its frame can still be reloaded with the new text.
+    fallback.current = setTimeout(() => {
+      if (ready.current) return;
+      if (!readyEver.current && sent.current === latest.current) { untracked.current = true; return; }
+      setGeneration((value) => value + 1);
+    }, 1000);
+  };
+  const sync = () => {
+    const target = frame.current?.contentWindow;
+    if (!target || !shell.current) return;
+    if (untracked.current) { untracked.current = false; setGeneration((value) => value + 1); return; }
+    if (!ready.current) return;
+    const next = latest.current;
+    if (sent.current === next) return;
+    sent.current = next;
+    ready.current = false;
+    arm();
+    target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true) }, '*');
+  };
+
   useLayoutEffect(() => {
-    let delivered = false;
-    let first = 0, second = 0;
+    latest.current = text;
+    sync();
+  }, [text]);
+  useLayoutEffect(() => {
+    shell.current = false;
+    ready.current = false;
+    readyEver.current = false;
+    untracked.current = false;
+    sent.current = null;
+    clearTimeout(fallback.current);
+  }, [generation]);
+  useLayoutEffect(() => {
     const deliver = (event: MessageEvent) => {
       const target = frame.current?.contentWindow;
       if (!target || event.source !== target) return;
       if (event.data === preview.message) {
-        target.postMessage(text + scrollTracker, '*');
-        if (!tracking.current) target.postMessage({ [scrollToMessage]: scroll.current }, '*');
-        if (delivered) return;
-        delivered = true;
-        // Give the frame two paints with its document before uncovering it.
-        first = requestAnimationFrame(() => { second = requestAnimationFrame(() => ready.current?.()); });
+        if (shell.current) return;
+        shell.current = true;
+        ready.current = false;
+        const next = latest.current;
+        sent.current = next;
+        arm();
+        target.postMessage(next + pageTracker(scroll.current, false), '*');
         return;
       }
-      const at = event.data?.[scrollMessage] as (ScrollPosition & { restored: boolean }) | undefined;
-      if (at && typeof at.x === 'number' && typeof at.y === 'number' && (tracking.current || at.restored)) scroll.current = at;
+      if (event.data?.[readyMessage]) {
+        clearTimeout(fallback.current);
+        ready.current = true;
+        readyEver.current = true;
+        untracked.current = false;
+        sync();
+        return;
+      }
+      const href = event.data?.[openMessage];
+      if (typeof href === 'string' && /^https?:/i.test(href)) { void context.host.open(href).catch(() => undefined); return; }
+      const at = event.data?.[scrollMessage] as ScrollPosition | undefined;
+      if (at && typeof at.x === 'number' && typeof at.y === 'number') scroll.current = at;
     };
     addEventListener('message', deliver);
     return () => {
       removeEventListener('message', deliver);
-      cancelAnimationFrame(first);
-      cancelAnimationFrame(second);
+      clearTimeout(fallback.current);
     };
-  }, [text]);
-  return <iframe className={className} ref={frame} title="HTML 预览" sandbox="allow-scripts" src={preview.url} />;
-}
-
-type Layer = { id: number; text: string };
-
-// A changed page is loaded in a frame behind the one on screen and swapped in once it has painted, so the pane never
-// goes empty between the two documents.
-function HtmlFrame({ text }: { text: string }) {
-  const sequence = useRef(0);
-  const scroll = useRef<ScrollPosition>({ x: 0, y: 0 });
-  const [frames, setFrames] = useState<{ shown: Layer; next: Layer | null }>(() => ({ shown: { id: 0, text }, next: null }));
-  useEffect(() => {
-    const id = ++sequence.current;
-    setFrames((state) => {
-      if (text === state.shown.text) return state.next ? { shown: state.shown, next: null } : state;
-      return { shown: state.shown, next: { id, text } };
-    });
-  }, [text]);
-  const commit = (id: number) => setFrames((state) => state.next?.id === id ? { shown: state.next, next: null } : state);
-  return <div className="preview-frames">
-    {frames.next && <HtmlFrameLayer key={frames.next.id} text={frames.next.text} className="preview-frame-next" scroll={scroll} shown={false} onReady={() => commit(frames.next!.id)} />}
-    <HtmlFrameLayer key={frames.shown.id} text={frames.shown.text} className={frames.next ? 'preview-frame preview-frame-old' : 'preview-frame'} scroll={scroll} shown />
-  </div>;
+  }, []);
+  return <iframe key={generation} className="preview-frame" ref={frame} title="HTML 预览" sandbox="allow-scripts" src={preview.url} />;
 }
 
 export function mount(_container: HTMLElement, ui: UiContext) {
