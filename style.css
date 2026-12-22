@@ -21,6 +21,10 @@
 
 /* The tab is what scrolls, so the scrollbar sits at its right edge whatever width the page was given. */
 .preview-scroll { flex: 1; min-height: 0; overflow: auto; }
+/* The shell styles sidebar scrollbars; the editor gives its thumb a 5px radius, which the preview scrollers match. */
+.preview-scroll::-webkit-scrollbar-thumb,
+.preview-image::-webkit-scrollbar-thumb,
+.preview-markdown pre::-webkit-scrollbar-thumb { border-radius: 5px; }
 /* A row whose page is shorter than the tab still fills the tab, so the divider's line runs all the way down. */
 .preview-page-row { display: flex; min-height: 100%; }
 /* The page's width is written by ui.tsx, so `flex: none` keeps exactly that width rather than letting the row shrink it. */

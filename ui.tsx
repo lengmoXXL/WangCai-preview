@@ -323,6 +323,16 @@ const scrollMessage = '__wangcaiPreviewScroll';
 const updateMessage = '__wangcaiPreviewUpdate';
 const readyMessage = '__wangcaiPreviewReady';
 const openMessage = '__wangcaiPreviewOpen';
+// The shell's sidebar styles do not cross into the frame's document, so the frame carries the same scrollbar rules the
+// editor's scroller gets from the sidebar, with the editor's rounded thumb.
+const previewScrollbar = `::-webkit-scrollbar { width: 10px; height: 12px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { background: transparent; border-radius: 5px; }
+html:hover::-webkit-scrollbar-thumb, html:hover *::-webkit-scrollbar-thumb,
+html[data-scrolling]::-webkit-scrollbar-thumb, html[data-scrolling] *::-webkit-scrollbar-thumb { background: #79797966; }
+html::-webkit-scrollbar-thumb:hover, html *::-webkit-scrollbar-thumb:hover { background: #646464b3; }
+html::-webkit-scrollbar-thumb:active, html *::-webkit-scrollbar-thumb:active { background: #bfbfbf66; }
+::-webkit-scrollbar-button { display: none; }`;
 // Core's preview shell handles links on a freshly loaded document, but an in-place update replaces its listener.
 const linkTracker = `window.addEventListener('click', (click) => {
     const node = click.composedPath().find((item) => item && /^(a|area)$/i.test(item.tagName ?? ''));
@@ -342,8 +352,20 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
   const base = () => document.querySelector('style[data-wangcai-base]')
     ?? (document.head?.firstElementChild?.tagName === 'STYLE' ? document.head.firstElementChild : null);
   const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY } }, '*');
-  window.addEventListener('scroll', report, { passive: true });
+  let scrollTimer;
+  window.addEventListener('scroll', () => {
+    report();
+    document.documentElement?.setAttribute('data-scrolling', '');
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => document.documentElement?.removeAttribute('data-scrolling'), 700);
+  }, { passive: true });
   ${followLinks ? linkTracker : ''}
+  if (document.head) {
+    const style = document.createElement('style');
+    style.setAttribute('data-wangcai-scrollbar', '');
+    style.textContent = ${JSON.stringify(previewScrollbar)};
+    document.head.append(style);
+  }
   window.addEventListener('message', (event) => {
     const next = event.source === window.parent && event.data && event.data[${JSON.stringify(updateMessage)}];
     if (!next) return;
@@ -367,6 +389,9 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
   });
   document.currentScript?.remove();
 })();</script>`;
+
+const trackedPage = (text: string, scroll: ScrollPosition, followLinks: boolean) =>
+  text + pageTracker(scroll, followLinks);
 
 // The document asks for its content once, when it loads; the listener goes in before the frame loads, which is when
 // the document asks for what to show.
@@ -401,7 +426,7 @@ function HtmlFrame({ text }: { text: string }) {
     sent.current = next;
     ready.current = false;
     arm();
-    target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true) }, '*');
+    target.postMessage({ [updateMessage]: trackedPage(next, scroll.current, true) }, '*');
   };
 
   useLayoutEffect(() => {
@@ -427,7 +452,7 @@ function HtmlFrame({ text }: { text: string }) {
         const next = latest.current;
         sent.current = next;
         arm();
-        target.postMessage(next + pageTracker(scroll.current, false), '*');
+        target.postMessage(trackedPage(next, scroll.current, false), '*');
         return;
       }
       if (event.data?.[readyMessage]) {
