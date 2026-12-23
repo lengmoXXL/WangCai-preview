@@ -323,16 +323,6 @@ const scrollMessage = '__wangcaiPreviewScroll';
 const updateMessage = '__wangcaiPreviewUpdate';
 const readyMessage = '__wangcaiPreviewReady';
 const openMessage = '__wangcaiPreviewOpen';
-// The shell's sidebar styles do not cross into the frame's document, so the frame carries the same scrollbar rules the
-// editor's scroller gets from the sidebar, with the editor's rounded thumb.
-const previewScrollbar = `::-webkit-scrollbar { width: 10px; height: 12px; }
-::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
-::-webkit-scrollbar-thumb { background: transparent; border-radius: 5px; }
-html:hover::-webkit-scrollbar-thumb, html:hover *::-webkit-scrollbar-thumb,
-html[data-scrolling]::-webkit-scrollbar-thumb, html[data-scrolling] *::-webkit-scrollbar-thumb { background: #79797966; }
-html::-webkit-scrollbar-thumb:hover, html *::-webkit-scrollbar-thumb:hover { background: #646464b3; }
-html::-webkit-scrollbar-thumb:active, html *::-webkit-scrollbar-thumb:active { background: #bfbfbf66; }
-::-webkit-scrollbar-button { display: none; }`;
 // Core's preview shell handles links on a freshly loaded document, but an in-place update replaces its listener.
 const linkTracker = `window.addEventListener('click', (click) => {
     const node = click.composedPath().find((item) => item && /^(a|area)$/i.test(item.tagName ?? ''));
@@ -360,16 +350,10 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
     scrollTimer = setTimeout(() => document.documentElement?.removeAttribute('data-scrolling'), 700);
   }, { passive: true });
   ${followLinks ? linkTracker : ''}
-  if (document.head) {
-    const style = document.createElement('style');
-    style.setAttribute('data-wangcai-scrollbar', '');
-    style.textContent = ${JSON.stringify(previewScrollbar)};
-    document.head.append(style);
-  }
   window.addEventListener('message', (event) => {
     const next = event.source === window.parent && event.data && event.data[${JSON.stringify(updateMessage)}];
     if (!next) return;
-    const css = base()?.sheet?.cssRules?.[0]?.cssText;
+    const css = base()?.textContent;
     document.open();
     document.write(next);
     document.close();
