@@ -185,3 +185,22 @@ test('a burst of changes is read once, and unchanged content leaves the page as 
   await settled();
   assert.equal(tab.renders, painted);
 });
+
+test('the reload button retries a failed read and clears the failure while it runs', async (t) => {
+  const app = preview(t);
+  const tab = app.open('workspace');
+  app.send(file('/notes.md'));
+  await settled();
+  app.reads[0].response.reject(new Error('missing file'));
+  await settled();
+  assert.equal(tab.props.shown.failed, true);
+  tab.props.reload();
+  await settled();
+  assert.equal(tab.props.shown.failed, undefined);
+  assert.equal(tab.props.shown.text, undefined);
+  app.finish(1, '# Reloaded');
+  await settled();
+  assert.equal(tab.props.shown.text, '# Reloaded');
+  assert.equal(tab.props.shown.failed, undefined);
+  assert.deepEqual(app.notices, ['missing file']);
+});

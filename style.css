@@ -1,10 +1,10 @@
-/* The preview tab: the two steps through what it has shown, the path of the file on show, and that file underneath. */
+/* The preview tab: the steps through shown files, the reload action, the path of the file on show, and that file underneath. */
 .preview { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--wc-foreground); }
 .preview, .preview * { box-sizing: border-box; }
 .preview-head { flex-shrink: 0; display: flex; align-items: center; gap: 4px; height: 29px; padding: 0 6px; border-bottom: 1px solid var(--wc-border); }
-/* The two steps share one look with the editor's icon buttons: a muted arrow that turns into the foreground colour on an
-   overlay while the pointer is on it, takes the accent colour as an outline with the keyboard, and fades where there is
-   nowhere to step. */
+/* The header icons share one look with the editor's icon buttons: a muted glyph that turns into the foreground colour on
+   an overlay while the pointer is on it, takes the accent colour as an outline with the keyboard, and fades where it is
+   unavailable. */
 .preview-icon { display: grid; place-items: center; flex-shrink: 0; width: 24px; height: 24px; padding: 4px; color: var(--wc-muted); background: transparent; border: 0; border-radius: 4px; cursor: pointer; }
 .preview-icon:hover:not(:disabled) { color: var(--wc-foreground); background: var(--wc-overlay); }
 .preview-icon:disabled { opacity: 0.35; cursor: default; }

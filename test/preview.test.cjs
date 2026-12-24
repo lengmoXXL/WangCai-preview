@@ -150,6 +150,20 @@ test('a file that cannot be read says so in the window corner and the plugin log
   assert.deepEqual(errors, []);
 }));
 
+test('a failed read can be retried with the reload button', { timeout: 180000 }, () => withWindow('wangcai-preview-reload', lists, async ({ home, page, errors }) => {
+  const written = join(home, 'retry.md');
+  await openPreview(page);
+  const reload = panel(page).getByRole('button', { name: '刷新' });
+  assert.equal(await reload.isDisabled(), true);
+  await send(page, { type: 'file', machine, path: written });
+  await panel(page).locator('.preview-message').filter({ hasText: '读取失败' }).waitFor();
+  assert.equal(await reload.isDisabled(), false);
+  writeFileSync(written, '# Retried title\n');
+  await reload.click();
+  await panel(page).getByRole('heading', { name: 'Retried title' }).waitFor();
+  assert.deepEqual(errors, []);
+}));
+
 test('a page fills the tab from its left edge, the divider on the right of the page narrows it, and the tab is what scrolls', { timeout: 180000 }, () => withWindow('wangcai-preview-width', lists, async ({ home, page, errors }) => {
   const written = join(home, 'wide.md');
   writeFileSync(written, `# Wide title\n\n${'body '.repeat(200)}\n`);

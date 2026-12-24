@@ -92,6 +92,17 @@ const watch = (holder: string, file?: FileClick) => {
   void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).catch(() => undefined);
 };
 
+const reload = (tab: Tab) => {
+  const visit = tab.visit;
+  if (!visit?.holder) return;
+  watch(visit.holder, visit.file);
+  if (visit.result && 'failed' in visit.result) {
+    visit.result = undefined;
+    tab.paint();
+  }
+  void refresh(tab, visit);
+};
+
 const stopShowing = (tab: Tab) => {
   const visit = tab.visit;
   tab.visit = undefined;
@@ -188,6 +199,7 @@ export function open(scope: UiContext, record?: TabRecord) {
     view.paint = () => root.render(<Page shown={{ file: view.visit?.file, ...view.visit?.result }}
       back={view.index > 0 ? () => step(view, -1) : undefined}
       forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
+      reload={view.visit?.holder ? () => reload(view) : undefined}
       follow={(href) => void follow(view, href)} />);
     view.paint();
     const sent = waiting.get(view.key);
@@ -203,7 +215,7 @@ export function open(scope: UiContext, record?: TabRecord) {
   } });
 }
 
-function Header({ file, back, forward }: { file?: FileClick; back?: () => void; forward?: () => void }) {
+function Header({ file, back, forward, reload }: { file?: FileClick; back?: () => void; forward?: () => void; reload?: () => void }) {
   return <header className="preview-head">
     <button className="preview-icon" aria-label="后退" title="后退" disabled={!back} onClick={back}>
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3 2 8l5 5 M2 8h12" /></svg>
@@ -211,17 +223,26 @@ function Header({ file, back, forward }: { file?: FileClick; back?: () => void; 
     <button className="preview-icon" aria-label="前进" title="前进" disabled={!forward} onClick={forward}>
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m9 3 5 5-5 5 M2 8h12" /></svg>
     </button>
+    <button className="preview-icon" aria-label="刷新" title="刷新" disabled={!reload} onClick={reload}>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.54 M13 2.5v3h-3" /></svg>
+    </button>
     <input className="preview-path" aria-label="路径" title={file?.path ?? ''} value={file?.path ?? ''} readOnly />
   </header>;
 }
 
 type LinkClick = (href: string) => void;
 
-function Page({ shown, back, forward, follow }: { shown: Shown; back?: () => void; forward?: () => void; follow: LinkClick }) {
+function Page({ shown, back, forward, reload, follow }: {
+  shown: Shown;
+  back?: () => void;
+  forward?: () => void;
+  reload?: () => void;
+  follow: LinkClick;
+}) {
   const file = shown.file;
   const kind = file && kindOf(file.path);
   return <section className="preview" aria-label={identity.title} style={{ fontFamily: font.family, fontSize: font.size }}>
-    <Header file={file} back={back} forward={forward} />
+    <Header file={file} back={back} forward={forward} reload={reload} />
     {!file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
       : kind === 'other' ? <div className="preview-message">{noPreview}</div>
       : shown.text === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
