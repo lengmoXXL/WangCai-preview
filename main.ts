@@ -16,7 +16,8 @@ export function activate(context: MainContext) {
   const connections = new Set<() => void>();
 
   const withConnection = async <T>(machine: FileClick['machine'], run: (connection: MachineConnection, keep: () => () => void) => Promise<T>) => {
-    // Each attempt gets a signal so the SDK's listener follows the lifetime of that attempt.
+    // The SDK adds an abort listener for each connection and removes it when that signal aborts.
+    // A fresh derived signal per attempt lets the listener go away with the attempt.
     const connection = await context.connect(machine, AbortSignal.any([lifetime.signal]));
     const release = () => { if (connections.delete(release)) connection.disconnect(); };
     connections.add(release);

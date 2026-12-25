@@ -12,17 +12,17 @@ let font: Font;
 let activeWorkspaceId: string | undefined;
 let context: UiContext;
 
-type Shown = { file?: FileClick; text?: string; failed?: boolean };
-type Visit = {
+type Shown = { file?: FileClick; content?: string; failed?: boolean };
+type VisitState = {
   file: FileClick;
   holder?: string;
   reading?: AbortController;
   timer?: ReturnType<typeof setTimeout>;
-  result?: { text: string } | { failed: true };
+  result?: Omit<Shown, 'file'>;
 };
 type Tab = {
   key: string;
-  visit?: Visit;
+  visit?: VisitState;
   history: FileClick[];
   index: number;
   paint: () => void;
@@ -33,7 +33,7 @@ const waiting = new Map<string, FileClick>();
 const identity = { id: 'preview', title: '预览' };
 export const title = identity.title;
 
-const readText = async ({ machine, path }: FileClick, signal: AbortSignal) => {
+const readContent = async ({ machine, path }: FileClick, signal: AbortSignal) => {
   const pieces: Uint8Array<ArrayBuffer>[] = [];
   for (let index = 0; ; index++) {
     const piece = await context.ui.request<Uint8Array<ArrayBuffer>>('read', { machine, path, index });
@@ -57,15 +57,15 @@ const readText = async ({ machine, path }: FileClick, signal: AbortSignal) => {
   catch { throw new Error(noPreview); }
 };
 
-const refresh = async (tab: Tab, visit: Visit) => {
+const refresh = async (tab: Tab, visit: VisitState) => {
   visit.reading?.abort();
   const reading = visit.reading = new AbortController();
   let same = false;
   try {
-    const text = await readText(visit.file, reading.signal);
+    const content = await readContent(visit.file, reading.signal);
     if (reading.signal.aborted) return;
-    same = visit.result !== undefined && 'text' in visit.result && visit.result.text === text;
-    visit.result = { text };
+    same = visit.result !== undefined && 'content' in visit.result && visit.result.content === content;
+    visit.result = { content };
   } catch (problem) {
     if (reading.signal.aborted) return;
     context.notify.error((problem as Error).message);
@@ -77,7 +77,7 @@ const refresh = async (tab: Tab, visit: Visit) => {
 
 // A save reaches a file in more than one event (truncate, write, rename), so changes wait out the burst before a read.
 const watchDelay = 80;
-const scheduleRefresh = (tab: Tab, visit: Visit) => {
+const scheduleRefresh = (tab: Tab, visit: VisitState) => {
   clearTimeout(visit.timer);
   visit.timer = setTimeout(() => {
     visit.timer = undefined;
@@ -90,6 +90,10 @@ const tabKey = (workspaceId?: string) => workspaceId ?? '';
 
 const watch = (holder: string, file?: FileClick) => {
   void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).catch(() => undefined);
+};
+
+const openExternal = (href: string) => {
+  void context.host.open(href).catch(() => undefined);
 };
 
 const reload = (tab: Tab) => {
@@ -123,7 +127,7 @@ const show = (tab: Tab, file: FileClick) => {
   }
 };
 
-const visit = (tab: Tab, file: FileClick) => {
+const navigate = (tab: Tab, file: FileClick) => {
   const standing = tab.history[tab.index];
   if (standing?.path === file.path && machineKey(standing.machine) === machineKey(file.machine)) return;
   tab.history = [...tab.history.slice(0, tab.index + 1), file];
@@ -162,7 +166,7 @@ const follow = async (tab: Tab, href: string) => {
   if (!source) return;
   const page = source.file;
   if (/^https?:/i.test(href)) {
-    void context.host.open(href).catch(() => undefined);
+    openExternal(href);
     return;
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return;
@@ -170,7 +174,7 @@ const follow = async (tab: Tab, href: string) => {
   if (!path) return;
   const file: FileClick = { type: 'file', machine: page.machine, path };
   if (kindOf(path) !== 'other') {
-    visit(tab, file);
+    navigate(tab, file);
     return;
   }
   // A name this view does not draw may be a directory, and the files view is the plugin that draws those.
@@ -183,7 +187,7 @@ const follow = async (tab: Tab, href: string) => {
 const receive = (file: FileClick) => {
   const key = tabKey(activeWorkspaceId);
   const tab = tabs.get(key);
-  if (tab) visit(tab, file);
+  if (tab) navigate(tab, file);
   else waiting.set(key, file);
   void context.window.publish('core:show-view', { plugin: identity.id });
 };
@@ -205,7 +209,7 @@ export function open(scope: UiContext, record?: TabRecord) {
     const sent = waiting.get(view.key);
     if (sent) {
       waiting.delete(view.key);
-      visit(view, sent);
+      navigate(view, sent);
     }
     return { dispose: () => {
       stopShowing(view);
@@ -245,10 +249,10 @@ function Page({ shown, back, forward, reload, follow }: {
     <Header file={file} back={back} forward={forward} reload={reload} />
     {!file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
       : kind === 'other' ? <div className="preview-message">{noPreview}</div>
-      : shown.text === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
-      : kind === 'image' ? <div className="preview-image"><ImagePage src={shown.text} alt={file.path} /></div>
-      : kind === 'markdown' ? <MarkdownPage text={shown.text} onLink={follow} />
-      : <HtmlFrame text={shown.text} />}
+      : shown.content === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
+      : kind === 'image' ? <div className="preview-image"><ImagePage src={shown.content} alt={file.path} /></div>
+      : kind === 'markdown' ? <MarkdownPage text={shown.content} onLink={follow} />
+      : <HtmlFrame text={shown.content} />}
   </section>;
 }
 
@@ -470,7 +474,7 @@ function HtmlFrame({ text }: { text: string }) {
         return;
       }
       const href = event.data?.[openMessage];
-      if (typeof href === 'string' && /^https?:/i.test(href)) { void context.host.open(href).catch(() => undefined); return; }
+      if (typeof href === 'string' && /^https?:/i.test(href)) { openExternal(href); return; }
       const at = event.data?.[scrollMessage] as ScrollPosition | undefined;
       if (at && typeof at.x === 'number' && typeof at.y === 'number') scroll.current = at;
     };
@@ -504,8 +508,8 @@ export function mount(_container: HTMLElement, ui: UiContext) {
   const offOpen = ui.window.subscribe<FileClick>('preview:open', receive);
   const offChanged = ui.ui.subscribe<string>('changed', (holder) => {
     for (const tab of tabs.values()) {
-      const visit = tab.visit;
-      if (visit?.holder === holder) { scheduleRefresh(tab, visit); break; }
+      const current = tab.visit;
+      if (current?.holder === holder) { scheduleRefresh(tab, current); break; }
     }
   });
   return () => { offWorkspace(); offOpen(); offChanged(); waiting.clear(); };

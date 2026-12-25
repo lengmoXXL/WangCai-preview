@@ -103,7 +103,7 @@ test('a second refresh cannot be overwritten by the first read of the same file'
   await settled();
   app.finish(0, 'old');
   await settled();
-  assert.equal(tab.props.shown.text, 'new');
+  assert.equal(tab.props.shown.content, 'new');
 });
 
 test('returning to a file still loading starts a new read, and closing drops late failures', async (t) => {
@@ -119,7 +119,7 @@ test('returning to a file still loading starts a new read, and closing drops lat
   await settled();
   app.finish(0, 'old first');
   await settled();
-  assert.equal(tab.props.shown.text, 'new first');
+  assert.equal(tab.props.shown.content, 'new first');
 
   await quiet(app.watches.at(-1));
   tab.close();
@@ -197,10 +197,10 @@ test('the reload button retries a failed read and clears the failure while it ru
   tab.props.reload();
   await settled();
   assert.equal(tab.props.shown.failed, undefined);
-  assert.equal(tab.props.shown.text, undefined);
+  assert.equal(tab.props.shown.content, undefined);
   app.finish(1, '# Reloaded');
   await settled();
-  assert.equal(tab.props.shown.text, '# Reloaded');
+  assert.equal(tab.props.shown.content, '# Reloaded');
   assert.equal(tab.props.shown.failed, undefined);
   assert.deepEqual(app.notices, ['missing file']);
 });
