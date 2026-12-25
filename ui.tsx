@@ -363,13 +363,14 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
   const base = () => document.querySelector('style[data-wangcai-base]')
     ?? (document.head?.firstElementChild?.tagName === 'STYLE' ? document.head.firstElementChild : null);
   const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY } }, '*');
-  let scrollTimer;
-  window.addEventListener('scroll', () => {
-    report();
-    document.documentElement?.setAttribute('data-scrolling', '');
-    clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => document.documentElement?.removeAttribute('data-scrolling'), 700);
-  }, { passive: true });
+  window.addEventListener('scroll', report, { passive: true });
+  const idle = new WeakMap();
+  document.addEventListener('scroll', (event) => {
+    const target = event.target instanceof Element ? event.target : document.documentElement;
+    target.setAttribute('data-scrolling', '');
+    clearTimeout(idle.get(target));
+    idle.set(target, setTimeout(() => target.removeAttribute('data-scrolling'), 700));
+  }, { capture: true, passive: true });
   ${followLinks ? linkTracker : ''}
   window.addEventListener('message', (event) => {
     const next = event.source === window.parent && event.data && event.data[${JSON.stringify(updateMessage)}];
