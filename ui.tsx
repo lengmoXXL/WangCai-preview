@@ -18,7 +18,7 @@ type VisitState = {
   holder?: string;
   reading?: AbortController;
   timer?: ReturnType<typeof setTimeout>;
-  result?: Omit<Shown, 'file'>;
+  result?: { content: string } | { failed: true };
 };
 type Tab = {
   key: string;
@@ -85,15 +85,8 @@ const scheduleRefresh = (tab: Tab, visit: VisitState) => {
   }, watchDelay);
 };
 
-// A tab can open before any workspace is selected.
-const tabKey = (workspaceId?: string) => workspaceId ?? '';
-
 const watch = (holder: string, file?: FileClick) => {
   void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).catch(() => undefined);
-};
-
-const openExternal = (href: string) => {
-  void context.host.open(href).catch(() => undefined);
 };
 
 const reload = (tab: Tab) => {
@@ -166,7 +159,7 @@ const follow = async (tab: Tab, href: string) => {
   if (!source) return;
   const page = source.file;
   if (/^https?:/i.test(href)) {
-    openExternal(href);
+    void context.host.open(href).catch(() => undefined);
     return;
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return;
@@ -185,7 +178,7 @@ const follow = async (tab: Tab, href: string) => {
 };
 
 const receive = (file: FileClick) => {
-  const key = tabKey(activeWorkspaceId);
+  const key = activeWorkspaceId ?? '';
   const tab = tabs.get(key);
   if (tab) navigate(tab, file);
   else waiting.set(key, file);
@@ -195,7 +188,7 @@ const receive = (file: FileClick) => {
 export function open(scope: UiContext, record?: TabRecord) {
   if (record && record.id !== identity.id) return;
   const workspaceId = record?.workspaceId ?? activeWorkspaceId;
-  const key = tabKey(workspaceId);
+  const key = workspaceId ?? '';
   const view: Tab = { key, history: [], index: -1, paint: () => {} };
   tabs.set(key, view);
   scope.host.tabs({ ...identity, workspaceId, mount(container) {
@@ -256,7 +249,7 @@ function Page({ shown, back, forward, reload, follow }: {
   </section>;
 }
 
-// A changed picture is decoded before it replaces the one on screen, so the old picture stays up until the new one can paint.
+// A changed picture is decoded before it replaces the one on screen, so the old picture stays up until the decode attempt settles.
 function ImagePage({ src, alt }: { src: string; alt: string }) {
   const [shown, setShown] = useState(src);
   useEffect(() => {
@@ -474,7 +467,7 @@ function HtmlFrame({ text }: { text: string }) {
         return;
       }
       const href = event.data?.[openMessage];
-      if (typeof href === 'string' && /^https?:/i.test(href)) { openExternal(href); return; }
+      if (typeof href === 'string' && /^https?:/i.test(href)) { void context.host.open(href).catch(() => undefined); return; }
       const at = event.data?.[scrollMessage] as ScrollPosition | undefined;
       if (at && typeof at.x === 'number' && typeof at.y === 'number') scroll.current = at;
     };
@@ -493,8 +486,8 @@ export function mount(_container: HTMLElement, ui: UiContext) {
   preview = ui.host.preview;
   const offWorkspace = ui.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => {
     activeWorkspaceId = value?.workspaceId;
-    const key = tabKey(activeWorkspaceId);
-    const unassigned = tabs.get(tabKey());
+    const key = activeWorkspaceId ?? '';
+    const unassigned = tabs.get('');
     if (activeWorkspaceId !== undefined && unassigned) {
       // Core moves an unscoped tab into the first selected workspace.
       tabs.delete(unassigned.key);

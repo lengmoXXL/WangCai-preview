@@ -14,7 +14,7 @@ export const pieceSize = 4 * 1024 * 1024;
 export const machineKey = (machine: FileClick['machine']) => `${machine.id}|${machine.host ?? ''}`;
 
 // Chromium renders these straight from a data URL.
-const imageTypes: Record<string, string> = {
+const imageTypes: Partial<Record<string, string>> = {
   avif: 'image/avif', bmp: 'image/bmp', gif: 'image/gif', ico: 'image/x-icon',
   jpeg: 'image/jpeg', jpg: 'image/jpeg', png: 'image/png', svg: 'image/svg+xml', webp: 'image/webp',
 };

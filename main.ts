@@ -16,9 +16,7 @@ export function activate(context: MainContext) {
   const connections = new Set<() => void>();
 
   const withConnection = async <T>(machine: FileClick['machine'], run: (connection: MachineConnection, keep: () => () => void) => Promise<T>) => {
-    // The SDK adds an abort listener for each connection and removes it when that signal aborts.
-    // A fresh derived signal per attempt lets the listener go away with the attempt.
-    const connection = await context.connect(machine, AbortSignal.any([lifetime.signal]));
+    const connection = await context.connect(machine, lifetime.signal);
     const release = () => { if (connections.delete(release)) connection.disconnect(); };
     connections.add(release);
     let kept = false;
@@ -31,7 +29,7 @@ export function activate(context: MainContext) {
   };
 
   // The renderer keeps asking for the next piece until one comes back short.
-  const stopRead = context.ui.handle('read', ({ machine, path, index }: { machine: FileClick['machine']; path: string; index: number }) =>
+  const offRead = context.ui.handle('read', ({ machine, path, index }: { machine: FileClick['machine']; path: string; index: number }) =>
     withConnection(machine, async (connection) => {
       const piece = await connection.subprocess.exec('dd', [`if=${path}`, `bs=${pieceSize}`, `skip=${index}`, 'count=1'], { cwd: '/' });
       if (piece.code !== 0) throw new Error(Buffer.from(piece.stderr).toString().trim() || `dd failed (${piece.code})`);
@@ -45,7 +43,7 @@ export function activate(context: MainContext) {
     watchers.delete(holder);
     watch?.close?.();
   };
-  const stopWatch = context.ui.handle('watch', async ({ holder, machine, path }: { holder: string; machine?: FileClick['machine']; path?: string }) => {
+  const offWatch = context.ui.handle('watch', async ({ holder, machine, path }: { holder: string; machine?: FileClick['machine']; path?: string }) => {
     if (machine === undefined || path === undefined) {
       stopWatching(holder);
       return;
@@ -74,13 +72,13 @@ export function activate(context: MainContext) {
 
   // Where a link in a page lands: whether the path names a directory, which decides who opens it, or null when
   // nothing there is named.
-  const stopStat = context.ui.handle('stat', ({ machine, path }: { machine: FileClick['machine']; path: string }) =>
+  const offStat = context.ui.handle('stat', ({ machine, path }: { machine: FileClick['machine']; path: string }) =>
     withConnection(machine, async (connection) => (await connection.fs.stat(path))?.isDirectory ?? null));
 
   return async () => {
-    stopRead();
-    stopWatch();
-    stopStat();
+    offRead();
+    offWatch();
+    offStat();
     lifetime.abort();
     for (const holder of watchers.keys()) stopWatching(holder);
     for (const release of connections) release();
