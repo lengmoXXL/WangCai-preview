@@ -4,19 +4,13 @@ const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { until, withWindow } = require('@lengmoxxl/wangcai-testkit');
 
-// What a case does to the window's own chrome.
-//
-// The menu that makes a workspace is the space under the rows: the rows have to end above the list's bottom edge, so the
-// click lands on the list rather than on a row.
-const openWorkspaceMenu = async (page) => {
+/** Opens a local workspace, and waits for the shell its pane draws a moment after the workspace appears. */
+const createWorkspace = async (page) => {
+  // The menu that makes a workspace is the space under the rows: the rows have to end above the list's bottom edge, so the
+  // click lands on the list rather than on a row.
   const list = page.locator('.workspaces');
   const box = await list.boundingBox();
   await page.mouse.click(box.x + box.width / 2, box.y + box.height - 4, { button: 'right' });
-};
-
-/** Opens a local workspace, and waits for the shell its pane draws a moment after the workspace appears. */
-const createWorkspace = async (page) => {
-  await openWorkspaceMenu(page);
   await page.locator('#workspace-row-menu').getByRole('menuitem', { name: '新建 本机', exact: true }).click();
   // The terminal draws its text on a canvas, so no text reaches the DOM: the active pane's screen, with its render
   // layer attached, is what says the shell's pane has drawn.

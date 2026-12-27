@@ -86,7 +86,10 @@ const scheduleRefresh = (tab: Tab, visit: VisitState) => {
 };
 
 const watch = (holder: string, file?: FileClick) => {
-  void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).catch(() => undefined);
+  void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).catch((error: Error) => {
+    // Watching only adds auto-refresh; a failed watch leaves the current preview readable and reloadable.
+    context.log.warn(`Preview watch: ${error.message}`);
+  });
 };
 
 const reload = (tab: Tab) => {
@@ -159,7 +162,7 @@ const follow = async (tab: Tab, href: string) => {
   if (!source) return;
   const page = source.file;
   if (/^https?:/i.test(href)) {
-    void context.host.open(href).catch(() => undefined);
+    void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
     return;
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return;
@@ -171,10 +174,15 @@ const follow = async (tab: Tab, href: string) => {
     return;
   }
   // A name this view does not draw may be a directory, and the files view is the plugin that draws those.
-  const directory = await context.ui.request<boolean | null>('stat', { machine: page.machine, path }).catch(() => null);
+  const directory = await context.ui.request<boolean | null>('stat', { machine: page.machine, path }).catch((error: Error) => {
+    // If the type cannot be read, open it as a file; the files view can still resolve a directory from there.
+    context.log.warn(`Preview stat for ${path}: ${error.message}`);
+    return null;
+  });
   // Revisiting the same path still invalidates a link from the previous visit.
   if (tab.visit !== source) return;
-  void context.window.publish('onclick', { ...file, type: directory === true ? 'directory' : 'file' });
+  void context.window.publish('onclick', { ...file, type: directory === true ? 'directory' : 'file' })
+    .catch((error: Error) => context.notify.error(error.message));
 };
 
 const receive = (file: FileClick) => {
@@ -182,7 +190,8 @@ const receive = (file: FileClick) => {
   const tab = tabs.get(key);
   if (tab) navigate(tab, file);
   else waiting.set(key, file);
-  void context.window.publish('core:show-view', { plugin: identity.id });
+  void context.window.publish('core:show-view', { plugin: identity.id })
+    .catch((error: Error) => context.notify.error(error.message));
 };
 
 export function open(scope: UiContext, record?: TabRecord) {
@@ -258,7 +267,11 @@ function ImagePage({ src, alt }: { src: string; alt: string }) {
     const image = new Image();
     image.src = src;
     const show = () => { if (live) setShown(src); };
-    image.decode().then(show, show);
+    image.decode().then(show).catch((error: Error) => {
+      // The img element still loads the source itself; swap so its own load state replaces the stale picture.
+      context.log.warn(`Preview decode: ${error.message}`);
+      show();
+    });
     return () => { live = false; };
   }, [src, shown]);
   return <img src={shown} alt={alt} />;
@@ -268,10 +281,6 @@ function ImagePage({ src, alt }: { src: string; alt: string }) {
 // line the reader chose.
 const widthKey = 'preview-page-width';
 const minPageWidth = 200;
-const keptShare = () => {
-  const kept = Number(localStorage.getItem(widthKey));
-  return kept > 0 && kept <= 1 ? kept : 1;
-};
 
 // A page of Markdown fills the tab from its left edge, and the divider on the page's right narrows it when moved. A link
 // in it asks the tab where it goes; the click itself takes nothing anywhere.
@@ -298,7 +307,10 @@ function MarkdownPage({ text, onLink }: { text: string; onLink: LinkClick }) {
   };
 
   useLayoutEffect(() => {
-    const paintKept = () => paint(keptShare() * room());
+    const paintKept = () => {
+      const kept = Number(localStorage.getItem(widthKey));
+      paint((kept > 0 && kept <= 1 ? kept : 1) * room());
+    };
     paintKept();
     const observer = new ResizeObserver(paintKept);
     observer.observe(scroller.current!);
@@ -393,9 +405,6 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
   document.currentScript?.remove();
 })();</script>`;
 
-const trackedPage = (text: string, scroll: ScrollPosition, followLinks: boolean) =>
-  text + pageTracker(scroll, followLinks);
-
 // The document asks for its content once, when it loads; the listener goes in before the frame loads, which is when
 // the document asks for what to show.
 function HtmlFrame({ text }: { text: string }) {
@@ -429,7 +438,7 @@ function HtmlFrame({ text }: { text: string }) {
     sent.current = next;
     ready.current = false;
     arm();
-    target.postMessage({ [updateMessage]: trackedPage(next, scroll.current, true) }, '*');
+    target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true) }, '*');
   };
 
   useLayoutEffect(() => {
@@ -455,7 +464,7 @@ function HtmlFrame({ text }: { text: string }) {
         const next = latest.current;
         sent.current = next;
         arm();
-        target.postMessage(trackedPage(next, scroll.current, false), '*');
+        target.postMessage(next + pageTracker(scroll.current, false), '*');
         return;
       }
       if (event.data?.[readyMessage]) {
@@ -467,7 +476,10 @@ function HtmlFrame({ text }: { text: string }) {
         return;
       }
       const href = event.data?.[openMessage];
-      if (typeof href === 'string' && /^https?:/i.test(href)) { void context.host.open(href).catch(() => undefined); return; }
+      if (typeof href === 'string' && /^https?:/i.test(href)) {
+        void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
+        return;
+      }
       const at = event.data?.[scrollMessage] as ScrollPosition | undefined;
       if (at && typeof at.x === 'number' && typeof at.y === 'number') scroll.current = at;
     };
@@ -497,7 +509,8 @@ export function mount(_container: HTMLElement, ui: UiContext) {
     // A file waits for the tab of the workspace it was sent from: once that workspace is left behind, it is stale.
     for (const pending of waiting.keys()) if (pending !== key) waiting.delete(pending);
   });
-  void ui.global.publish('workspace:query', null);
+  void ui.global.publish('workspace:query', null)
+    .catch((error: Error) => context.notify.error(error.message));
   const offOpen = ui.window.subscribe<FileClick>('preview:open', receive);
   const offChanged = ui.ui.subscribe<string>('changed', (holder) => {
     for (const tab of tabs.values()) {

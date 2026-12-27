@@ -59,7 +59,11 @@ export function activate(context: MainContext) {
         if (watchers.get(holder) !== watch) return;
         const stop = await connection.fs.watch(path, {}, () => {
           if (watchers.get(holder) === watch) context.ui.publish('changed', holder);
-        }).catch(() => undefined);
+        }).catch((error) => {
+          // Auto-refresh is best-effort: a file that cannot be watched still previews and can be reloaded by hand.
+          context.log.warn(`Preview watch for ${path}: ${error instanceof Error ? error.message : String(error)}`);
+          return undefined;
+        });
         if (!stop) return;
         if (watchers.get(holder) !== watch) { stop(); return; }
         const release = keep();
