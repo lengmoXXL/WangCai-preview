@@ -13,6 +13,17 @@
 /* The path of the file on show: a box to read and copy rather than write into, so a click into it only shows that it holds the focus. */
 .preview-path { flex: 1; min-width: 8ch; height: 24px; padding: 0 6px; font: inherit; color: var(--wc-muted); background: transparent; border: 1px solid transparent; border-radius: 4px; text-overflow: ellipsis; }
 .preview-path:focus { color: var(--wc-foreground); background: var(--wc-overlay); outline: none; }
+.preview-icon-active { color: var(--wc-accent); }
+.preview-search { flex: none; width: 150px; height: 24px; padding: 0 6px; font: inherit; color: var(--wc-foreground); background: var(--wc-overlay); border: 1px solid var(--wc-border); border-radius: 4px; outline: none; }
+.preview-search:focus { border-color: var(--wc-accent); }
+.preview-header-switch { flex: none; display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 4px; font: inherit; font-size: 11px; color: var(--wc-muted); background: transparent; border: 0; border-radius: 4px; cursor: pointer; }
+.preview-header-switch:hover { color: var(--wc-foreground); background: var(--wc-overlay); }
+.preview-header-switch:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: -2px; }
+.preview-header-switch i { position: relative; width: 24px; height: 14px; background: var(--wc-border); border-radius: 7px; transition: background 0.15s; }
+.preview-header-switch i::after { content: ''; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--wc-foreground); transition: transform 0.15s; }
+.preview-header-switch[aria-checked="true"] { color: var(--wc-foreground); }
+.preview-header-switch[aria-checked="true"] i { background: var(--wc-accent); }
+.preview-header-switch[aria-checked="true"] i::after { transform: translateX(10px); }
 .preview-message { padding: 12px; color: var(--wc-muted); }
 
 /* A picture is fitted to the pane it was given, never blown past its own size. */
@@ -103,6 +114,7 @@
 .preview-csv th.preview-csv-col-drop-before, .preview-csv td.preview-csv-cell.preview-csv-col-drop-before { box-shadow: inset 2px 0 0 var(--wc-accent); }
 .preview-csv th.preview-csv-col-drop-after, .preview-csv td.preview-csv-cell.preview-csv-col-drop-after { box-shadow: inset -2px 0 0 var(--wc-accent); }
 .preview-csv-cell { position: relative; cursor: cell; user-select: none; }
+.preview-csv-cell-text { display: block; min-height: 1lh; }
 .preview-csv-cell:hover { background: var(--wc-overlay); }
 .preview-csv-cell.preview-csv-selected { --sel-top: 0 0 0 0 transparent; --sel-bottom: 0 0 0 0 transparent; --sel-left: 0 0 0 0 transparent; --sel-right: 0 0 0 0 transparent; background: color-mix(in srgb, var(--wc-accent) 22%, var(--wc-background)); background-clip: border-box; border-color: transparent; box-shadow: var(--sel-top), var(--sel-bottom), var(--sel-left), var(--sel-right); }
 .preview-csv-cell.preview-csv-sel-top { --sel-top: inset 0 1px 0 var(--wc-accent); }
