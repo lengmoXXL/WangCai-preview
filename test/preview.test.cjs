@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { until, withWindow } = require('@lengmoxxl/wangcai-testkit');
+const { until, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
 
 /** Opens a local workspace, and waits for the shell its pane draws a moment after the workspace appears. */
 const createWorkspace = async (page) => {
@@ -155,6 +155,267 @@ test('a failed read can be retried with the reload button', { timeout: 180000 },
   writeFileSync(written, '# Retried title\n');
   await reload.click();
   await panel(page).getByRole('heading', { name: 'Retried title' }).waitFor();
+  assert.deepEqual(errors, []);
+}));
+
+test('a CSV page filters rows and deletes rows and columns back to the file', { timeout: 180000 }, () => withWindow('wangcai-preview-csv', lists, async ({ home, page, errors }) => {
+  const written = join(home, 'data.csv');
+  writeFileSync(written, 'name,role,city\nAlice,dev,Paris\nBob,ops,Berlin\nCara,dev,Paris\n');
+  await openPreview(page);
+  await send(page, { type: 'file', machine, path: written });
+  const grid = panel(page).locator('.preview-csv');
+  await grid.locator('table').waitFor();
+  assert.equal(await grid.getByRole('textbox', { name: '过滤 role' }).count(), 0);
+  assert.equal(await grid.locator('.preview-csv-count').count(), 0);
+  const bodyRows = () => grid.locator('tbody tr:not(.preview-csv-empty-row)').count();
+  writeFileSync(written, 'name,role,city\nAlice,dev,Paris\nBob,ops,Berlin\nCara,dev,Paris\nDan,qa,Rome\n');
+  await until(async () => (await bodyRows()) === 4);
+  await until(async () => (await grid.locator('td.preview-csv-cell').filter({ hasText: /^Dan$/ }).count()) === 1);
+  writeFileSync(written, 'name,role,city\nAlice,dev,Paris\nBob,ops,Berlin\nCara,dev,Paris\n');
+  await until(async () => (await bodyRows()) === 3);
+  const filterButton = grid.getByRole('button', { name: '过滤列 role' });
+  await filterButton.click();
+  const roleField = grid.getByRole('group', { name: 'role' });
+  assert.deepEqual(await roleField.getByRole('option').allTextContents(), ['dev', 'ops']);
+  await roleField.getByRole('option', { name: 'dev', exact: true }).click();
+  await until(async () => (await bodyRows()) === 2);
+  await roleField.getByRole('option', { name: 'ops', exact: true }).click();
+  await until(async () => (await bodyRows()) === 3);
+  await roleField.getByRole('option', { name: 'dev', exact: true }).click();
+  await until(async () => (await bodyRows()) === 1);
+  await roleField.getByRole('option', { name: 'ops', exact: true }).click();
+  await until(async () => (await bodyRows()) === 3);
+
+  const roleInput = grid.getByRole('textbox', { name: '过滤 role' });
+  await roleInput.fill('ops');
+  await roleInput.press('Enter');
+  await until(async () => (await filterButton.getAttribute('aria-expanded')) === 'false');
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('preview-csv')), true);
+  assert.match(await filterButton.getAttribute('class'), /preview-csv-filter-btn-active/);
+  assert.equal(await grid.getByRole('textbox', { name: '过滤 role' }).count(), 0);
+  await until(async () => (await bodyRows()) === 1);
+
+  await grid.locator('thead th').filter({ hasText: 'role' }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '左侧插入列' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,,role,city\nAlice,,dev,Paris\nBob,,ops,Berlin\nCara,,dev,Paris\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'name,列 2,role,city');
+  await until(async () => (await bodyRows()) === 1);
+  await page.waitForTimeout(300);
+  await grid.locator('thead th').filter({ hasText: '列 2' }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除列' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,role,city\nAlice,dev,Paris\nBob,ops,Berlin\nCara,dev,Paris\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'name,role,city');
+  await page.waitForTimeout(300);
+
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Bob$/ }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除行' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,role,city\nAlice,dev,Paris\nCara,dev,Paris\n');
+  await until(async () => (await grid.locator('.preview-csv td').filter({ hasText: 'Bob' }).count()) === 0);
+  await grid.locator('thead th').filter({ hasText: 'role' }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除列' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,city\nAlice,Paris\nCara,Paris\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'name,city');
+
+  const nameFilter = grid.getByRole('button', { name: '过滤列 name' });
+  await nameFilter.click();
+  await grid.getByRole('textbox', { name: '过滤 name' }).waitFor();
+  await nameFilter.click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '左侧插入列' }).click();
+  await until(async () => readFileSync(written, 'utf8') === ',name,city\n,Alice,Paris\n,Cara,Paris\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === '列 1,name,city');
+  assert.equal(await grid.getByRole('textbox', { name: '过滤 name' }).count(), 0);
+  await grid.locator('thead th').filter({ hasText: '列 1' }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除列' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,city\nAlice,Paris\nCara,Paris\n');
+
+  writeFileSync(written, 'name,city\nx');
+  await until(async () => (await bodyRows()) === 1 && (await grid.locator('td.preview-csv-cell').filter({ hasText: /^x$/ }).count()) === 1);
+  await grid.locator('thead th').filter({ hasText: 'name' }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除列' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'city\n\n');
+  await page.waitForTimeout(300);
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === 'name,city\nx');
+
+  writeFileSync(written, 'a\n""');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'a' && (await bodyRows()) === 1);
+  await grid.locator('tbody tr td.preview-csv-cell').first().dblclick();
+  const blankEditor = grid.locator('textarea.preview-csv-editor');
+  await blankEditor.waitFor();
+  await blankEditor.fill('x');
+  await blankEditor.press('Enter');
+  await until(async () => readFileSync(written, 'utf8') === 'a\nx');
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === 'a\n\n');
+  await until(async () => (await grid.locator('td.preview-csv-cell').filter({ hasText: /^x$/ }).count()) === 0);
+  assert.deepEqual(errors, []);
+}));
+
+test('a CSV page copies a cell, inserts rows and drags rows and columns back to the file', { timeout: 180000 }, () => withHome('wangcai-preview-csv-edit', lists, async ({ home, open }) => {
+  const errors = [];
+  const written = join(home, 'data.csv');
+  const original = 'name,role\nAlice,dev\nBob,ops\nCara,qe\n';
+  writeFileSync(written, original);
+  const { desktop, page } = await open();
+  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  await openPreview(page);
+  await send(page, { type: 'file', machine, path: written });
+  const grid = panel(page).locator('.preview-csv');
+  await grid.locator('table').waitFor();
+  await grid.getByRole('button', { name: '拖动行 1' }).dblclick();
+  assert.equal(await grid.locator('.preview-csv-editor').count(), 0);
+  const copyKey = process.platform === 'darwin' ? 'Meta+C' : 'Control+C';
+  const pasteKey = process.platform === 'darwin' ? 'Meta+V' : 'Control+V';
+
+  await panel(page).locator('.preview-path').focus();
+  await grid.getByRole('cell', { name: 'dev', exact: true }).click();
+  await page.keyboard.press(copyKey);
+  await until(async () => await desktop.evaluate(({ clipboard }) => clipboard.readText()) === 'dev');
+  await grid.locator('.preview-csv-copied').waitFor();
+
+  const devBox = await grid.getByRole('cell', { name: 'dev', exact: true }).boundingBox();
+  const opsBox = await grid.getByRole('cell', { name: 'ops', exact: true }).boundingBox();
+  await page.mouse.move(devBox.x + devBox.width / 2, devBox.y + devBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(opsBox.x + opsBox.width / 2, opsBox.y + opsBox.height / 2, { steps: 6 });
+  await page.mouse.up();
+  assert.equal(await grid.locator('.preview-csv-selected').count(), 2);
+  await page.keyboard.press(copyKey);
+  await until(async () => await desktop.evaluate(({ clipboard }) => clipboard.readText()) === 'dev\nops');
+  await desktop.evaluate(({ clipboard }) => clipboard.writeText('stale'));
+  await page.keyboard.press(copyKey);
+  await until(async () => await desktop.evaluate(({ clipboard }) => clipboard.readText()) === 'dev\nops');
+
+  const bob = () => grid.locator('tbody tr').filter({ hasText: 'Bob' });
+  await bob().locator('td.preview-csv-cell').filter({ hasText: /^Bob$/ }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '向上插入一行' }).click();
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('preview-csv')), true);
+  await until(async () => readFileSync(written, 'utf8') === 'name,role\nAlice,dev\n,\nBob,ops\nCara,qe\n');
+  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 4);
+  await page.waitForTimeout(300);
+  await grid.locator('tbody tr').nth(1).locator('td').first().click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除行' }).click();
+  await until(async () => readFileSync(written, 'utf8') === original);
+  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 3
+    && (await grid.getByRole('button', { name: '拖动行 2' }).count()) === 1);
+  await page.waitForTimeout(300);
+
+  await bob().locator('td.preview-csv-cell').filter({ hasText: /^Bob$/ }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '向下插入一行' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,role\nAlice,dev\nBob,ops\n,\nCara,qe\n');
+  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 4);
+  await page.waitForTimeout(300);
+  await grid.locator('tbody tr').nth(2).locator('td').first().click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除行' }).click();
+  await until(async () => readFileSync(written, 'utf8') === original);
+  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 3
+    && (await grid.getByRole('button', { name: '拖动行 2' }).count()) === 1);
+  await page.waitForTimeout(300);
+
+  const aliceRow = grid.locator('tbody tr').filter({ hasText: 'Alice' });
+  await grid.getByRole('button', { name: '拖动行 2' }).dragTo(aliceRow, { targetPosition: { x: 20, y: 3 } });
+  await until(async () => readFileSync(written, 'utf8') === 'name,role\nBob,ops\nAlice,dev\nCara,qe\n');
+  await until(async () => (await grid.locator('tbody tr').first().innerText()).includes('Bob'));
+  await page.waitForTimeout(300);
+
+  const filterButton = grid.getByRole('button', { name: '过滤列 role' });
+  await filterButton.click();
+  const roleInput = grid.getByRole('textbox', { name: '过滤 role' });
+  await roleInput.fill('ops');
+  await roleInput.press('Enter');
+  await until(async () => (await filterButton.getAttribute('aria-expanded')) === 'false');
+  assert.match(await filterButton.getAttribute('class'), /preview-csv-filter-btn-active/);
+  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 1);
+  assert.equal(await grid.getByRole('button', { name: '拖动行 1' }).getAttribute('aria-disabled'), 'true');
+
+  const roleHeader = grid.locator('thead th').nth(1);
+  const headerBox = await roleHeader.boundingBox();
+  await grid.getByRole('button', { name: '拖动列 name' }).dragTo(roleHeader, { targetPosition: { x: headerBox.width - 4, y: 10 } });
+  await until(async () => readFileSync(written, 'utf8') === 'role,name\nops,Bob\ndev,Alice\nqe,Cara\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'role,name');
+  assert.equal(await grid.locator('tbody tr:not(.preview-csv-empty-row)').count(), 1);
+  assert.equal(await grid.locator('td.preview-csv-cell').filter({ hasText: /^ops$/ }).count(), 1);
+
+  const nameColumnWidth = (await grid.locator('thead th').nth(1).boundingBox()).width;
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Bob$/ }).dblclick();
+  const cellEditor = grid.locator('textarea.preview-csv-editor');
+  await cellEditor.waitFor();
+  assert.ok(Math.abs((await grid.locator('thead th').nth(1).boundingBox()).width - nameColumnWidth) < 1);
+  await cellEditor.fill('Bobby');
+  await cellEditor.press('Enter');
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('preview-csv')), true);
+  await until(async () => readFileSync(written, 'utf8') === 'role,name\nops,Bobby\ndev,Alice\nqe,Cara\n');
+  await until(async () => (await grid.locator('td.preview-csv-cell').filter({ hasText: /^Bobby$/ }).count()) === 1);
+
+  const editedNameColumnWidth = (await grid.locator('thead th').nth(1).boundingBox()).width;
+  await grid.locator('.preview-csv-col-name').filter({ hasText: /^name$/ }).dblclick();
+  const headerEditor = grid.locator('input.preview-csv-editor-head');
+  await headerEditor.waitFor();
+  assert.ok(Math.abs((await grid.locator('thead th').nth(1).boundingBox()).width - editedNameColumnWidth) < 1);
+  await headerEditor.fill('full name');
+  await headerEditor.press('Enter');
+  await until(async () => readFileSync(written, 'utf8') === 'role,full name\nops,Bobby\ndev,Alice\nqe,Cara\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'role,full name');
+
+  await filterButton.click();
+  await grid.getByRole('button', { name: '清除' }).click();
+  await grid.getByRole('button', { name: '完成' }).click();
+  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 3);
+  await desktop.evaluate(({ clipboard }, text) => clipboard.writeText(text), 'A1\tB1\r\nA2\tB2\r\nA3\tB3');
+  await panel(page).locator('.preview-path').focus();
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Alice$/ }).click();
+  assert.equal(await desktop.evaluate(({ clipboard }) => clipboard.readText()), 'A1\tB1\r\nA2\tB2\r\nA3\tB3');
+  await page.keyboard.press(pasteKey);
+  await until(async () => readFileSync(written, 'utf8') === 'role,full name,\nops,Bobby\ndev,A1,B1\nqe,A2,B2\n,A3,B3\n');
+  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 4);
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === 'role,full name\nops,Bobby\ndev,Alice\nqe,Cara\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'role,full name');
+
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Bobby$/ }).dblclick();
+  const multiLineEditor = grid.locator('textarea.preview-csv-editor');
+  await multiLineEditor.waitFor();
+  await multiLineEditor.fill('Bobby');
+  await multiLineEditor.press('Alt+Enter');
+  await page.keyboard.type('Second line');
+  await multiLineEditor.press('Enter');
+  await until(async () => readFileSync(written, 'utf8') === 'role,full name\nops,"Bobby\nSecond line"\ndev,Alice\nqe,Cara\n');
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Alice$/ }).click();
+  await page.keyboard.press('Backspace');
+  await until(async () => readFileSync(written, 'utf8') === 'role,full name\nops,"Bobby\nSecond line"\ndev,\nqe,Cara\n');
+  await until(async () => (await grid.locator('td.preview-csv-cell').filter({ hasText: /^Alice$/ }).count()) === 0);
+
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^dev$/ }).click();
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Bobby/ }).click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '删除行' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'role,full name\ndev,\nqe,Cara\n');
+  await page.keyboard.press('Backspace');
+  await page.waitForTimeout(300);
+  assert.equal(readFileSync(written, 'utf8'), 'role,full name\ndev,\nqe,Cara\n');
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === 'role,full name\nops,"Bobby\nSecond line"\ndev,\nqe,Cara\n');
+
+  writeFileSync(written, '\uFEFFname,role\nAlice,dev\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'name,role');
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Alice$/ }).dblclick();
+  const bomEditor = grid.locator('textarea.preview-csv-editor');
+  await bomEditor.waitFor();
+  await bomEditor.dispatchEvent('contextmenu');
+  assert.equal(await grid.locator('.preview-csv-menu').count(), 0);
+  await bomEditor.fill('Alicia');
+  await bomEditor.press('Enter');
+  await until(async () => readFileSync(written, 'utf8') === '\uFEFFname,role\nAlicia,dev\n');
+
+  await grid.locator('td.preview-csv-cell').filter({ hasText: /^Alicia$/ }).dblclick();
+  const staleEditor = grid.locator('textarea.preview-csv-editor');
+  await staleEditor.waitFor();
+  await staleEditor.fill('Dirty');
+  writeFileSync(written, '\uFEFFname,role\nZed,ops\n');
+  await until(async () => (await grid.locator('td.preview-csv-cell').filter({ hasText: /^Zed$/ }).count()) === 1);
+  await page.waitForTimeout(300);
+  assert.equal(readFileSync(written, 'utf8'), '\uFEFFname,role\nZed,ops\n');
+  assert.equal(await grid.locator('.preview-csv-editor').count(), 0);
   assert.deepEqual(errors, []);
 }));
 

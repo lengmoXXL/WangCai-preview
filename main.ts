@@ -74,6 +74,21 @@ export function activate(context: MainContext) {
     }
   });
 
+  const offWrite = context.ui.handle('write', ({ machine, path, text }: { machine: FileClick['machine']; path: string; text: string }) =>
+    withConnection(machine, async (connection) => {
+      await connection.fs.writeFile(path, Buffer.from(text, 'utf8'));
+    }));
+
+  const offCopy = context.ui.handle('copy', ({ text }: { text: string }) => {
+    const { clipboard } = require('electron') as { clipboard: { writeText(text: string): void } };
+    clipboard.writeText(text);
+  });
+
+  const offPaste = context.ui.handle('paste', () => {
+    const { clipboard } = require('electron') as { clipboard: { readText(): string } };
+    return clipboard.readText();
+  });
+
   // Where a link in a page lands: whether the path names a directory, which decides who opens it, or null when
   // nothing there is named.
   const offStat = context.ui.handle('stat', ({ machine, path }: { machine: FileClick['machine']; path: string }) =>
@@ -82,6 +97,9 @@ export function activate(context: MainContext) {
   return async () => {
     offRead();
     offWatch();
+    offWrite();
+    offCopy();
+    offPaste();
     offStat();
     lifetime.abort();
     for (const holder of watchers.keys()) stopWatching(holder);

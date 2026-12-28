@@ -20,9 +20,10 @@ const imageTypes: Partial<Record<string, string>> = {
 };
 export const imageMime = (path: string) => imageTypes[path.split('.').pop()?.toLowerCase() ?? ''];
 
-// How a file is shown: a picture, a page written in Markdown, a page of its own, or nothing this view can read.
-type Kind = 'image' | 'markdown' | 'html' | 'other';
+// How a file is shown: a picture, Markdown, an HTML page, a CSV table, or nothing this view can read.
+type Kind = 'image' | 'markdown' | 'html' | 'csv' | 'other';
 export const kindOf = (path: string): Kind => imageMime(path) ? 'image'
   : /\.(md|markdown)$/i.test(path) ? 'markdown'
   : /\.html?$/i.test(path) ? 'html'
+  : /\.csv$/i.test(path) ? 'csv'
   : 'other';

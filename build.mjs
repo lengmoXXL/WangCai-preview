@@ -6,6 +6,7 @@ const source = import.meta.dirname;
 /** @type {import('esbuild').BuildOptions} */
 const mainOptions = {
   bundle: true, platform: 'node', target: 'node22', sourcemap: 'linked',
+  external: ['electron'],
   supported: { 'dynamic-import': false },
 };
 /** @type {import('esbuild').BuildOptions} */

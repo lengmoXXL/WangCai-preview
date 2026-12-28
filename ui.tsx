@@ -1,9 +1,11 @@
 import { createRoot } from 'react-dom/client';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { columnFilteringFeature, createColumnHelper, createFilteredRowModel, tableFeatures, useTable, type ColumnDef, type ColumnFiltersState } from '@tanstack/react-table';
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
+import { parseCsv, parseTsv, serializeCsv, type CsvDocument } from './csv';
 import { imageMime, kindOf, machineKey, noPreview, pieceSize, type FileClick, type Font } from './shared';
 import './style.css';
 
@@ -51,8 +53,8 @@ const readContent = async ({ machine, path }: FileClick, signal: AbortSignal) =>
       reader.readAsDataURL(new Blob(pieces, { type: mime }));
     });
   }
-  // A UTF-8 character can straddle two pieces.
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  // A UTF-8 character can straddle two pieces. CSV keeps its BOM so parse/serialize can write it back unchanged.
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: kindOf(path) === 'csv' });
   try { return pieces.map((piece, at) => decoder.decode(piece, { stream: at < pieces.length - 1 })).join(''); }
   catch { throw new Error(noPreview); }
 };
@@ -254,8 +256,867 @@ function Page({ shown, back, forward, reload, follow }: {
       : shown.content === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
       : kind === 'image' ? <div className="preview-image"><ImagePage src={shown.content} alt={file.path} /></div>
       : kind === 'markdown' ? <MarkdownPage text={shown.content} onLink={follow} />
+      : kind === 'csv' ? <CsvPage key={`${machineKey(file.machine)}:${file.path}`} text={shown.content} file={file} />
       : <HtmlFrame text={shown.content} />}
   </section>;
+}
+const csvFeatures = tableFeatures({
+  columnFilteringFeature,
+  filteredRowModel: createFilteredRowModel(),
+});
+type CsvFilterValue = { text: string; values: string[] };
+type CsvRow = { fileRow: number; cells: string[] };
+type CsvDrag = { axis: 'row'; fileRow: number } | { axis: 'column'; col: number };
+type CsvDrop = { axis: 'row'; fileRow: number; side: 'before' | 'after' } | { axis: 'column'; col: number; side: 'before' | 'after' };
+type CsvMenu = { kind: 'row'; fileRow: number; x: number; y: number } | { kind: 'column'; col: number; x: number; y: number };
+type CsvCell = { visibleRow: number; col: number };
+type CsvSelection = { anchor: CsvCell; focus: CsvCell };
+const csvColumn = createColumnHelper<typeof csvFeatures, CsvRow>();
+const remapColumnFilters = (filters: ColumnFiltersState, moved: (col: number) => number | null): ColumnFiltersState =>
+  filters.flatMap((filter) => {
+    const next = moved(Number(filter.id.slice(4)));
+    return next === null ? [] : [{ ...filter, id: `col-${next}` }];
+  });
+const tsvField = (value: string) => /[\t\r\n"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+const emptyCsvFilter = (): CsvFilterValue => ({ text: '', values: [] });
+const isCsvFilterActive = (filter: CsvFilterValue) => Boolean(filter.text.trim() || filter.values.length);
+const matchesCsvFilter = (value: unknown, filterValue: unknown) => {
+  const filter = filterValue as CsvFilterValue | undefined;
+  if (!filter) return true;
+  const cell = String(value ?? '').toLowerCase();
+  const text = filter.text.trim().toLowerCase();
+  if (text && !cell.includes(text)) return false;
+  return filter.values.length === 0 || filter.values.some((picked) => picked.toLowerCase() === cell);
+};
+
+function CsvCellEditor({ initial, header = false, onCommit, onCancel }: {
+  initial: string;
+  header?: boolean;
+  onCommit: (value: string) => boolean | void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const finished = useRef(false);
+  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const pendingCursor = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (pendingCursor.current === null) return;
+    inputRef.current?.setSelectionRange(pendingCursor.current, pendingCursor.current);
+    pendingCursor.current = null;
+  }, [value]);
+  const commit = () => {
+    if (finished.current) return;
+    finished.current = true;
+    if (onCommit(value) === false) finished.current = false;
+  };
+  const cancel = () => {
+    if (finished.current) return;
+    finished.current = true;
+    onCancel();
+  };
+  const keyDown = (event: ReactKeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+      return;
+    }
+    if (event.key !== 'Enter') return;
+    if (event.altKey && !header) {
+      event.preventDefault();
+      event.stopPropagation();
+      const start = event.currentTarget.selectionStart ?? value.length;
+      const end = event.currentTarget.selectionEnd ?? value.length;
+      pendingCursor.current = start + 1;
+      setValue(`${value.slice(0, start)}\n${value.slice(end)}`);
+      return;
+    }
+    if (!event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      commit();
+    }
+  };
+  const shared = {
+    autoFocus: true,
+    value,
+    onChange: (event: { target: { value: string } }) => setValue(event.target.value),
+    onBlur: commit,
+    onKeyDown: keyDown,
+    onMouseDown: (event: { stopPropagation: () => void }) => event.stopPropagation(),
+    onClick: (event: { stopPropagation: () => void }) => event.stopPropagation(),
+    onDoubleClick: (event: { stopPropagation: () => void }) => event.stopPropagation(),
+    onContextMenu: (event: { stopPropagation: () => void }) => event.stopPropagation(),
+    onFocus: (event: { currentTarget: { select: () => void } }) => event.currentTarget.select(),
+  };
+  return <span className={`preview-csv-editor-wrap${header ? ' preview-csv-editor-wrap-head' : ''}`}>
+    <span className="preview-csv-editor-ghost" aria-hidden="true">{initial}</span>
+    {header
+      ? <input className="preview-csv-editor preview-csv-editor-head" size={1} ref={(node) => { inputRef.current = node; }} {...shared} />
+      : <textarea className="preview-csv-editor" cols={1} rows={Math.min(6, Math.max(1, value.split('\n').length))} ref={(node) => { inputRef.current = node; }} {...shared} />}
+  </span>;
+}
+
+function CsvFilterField({ label, value, options, onChange, onDone }: {
+  label: string;
+  value: CsvFilterValue;
+  options: string[];
+  onChange: (value: CsvFilterValue) => void;
+  onDone: () => void;
+}) {
+  const query = value.text.trim().toLowerCase();
+  const chosen = new Set(value.values);
+  const candidates = options.filter((option) => !query || option.toLowerCase().includes(query));
+  return <div className="preview-csv-filter-field" role="group" aria-label={label}>
+    <span className="preview-csv-filter-label">{label}</span>
+    <input className="preview-csv-filter-input" aria-label={`过滤 ${label}`} placeholder={`过滤 ${label}…`} value={value.text}
+      onChange={(event) => onChange({ ...value, text: event.target.value })}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key !== 'Enter' && event.key !== 'Escape') return;
+        event.preventDefault();
+        onDone();
+      }} />
+    {candidates.length > 0 && <div className="preview-csv-filter-options" role="listbox" aria-label={`${label} 候选项`} aria-multiselectable="true">
+      {candidates.map((option) => {
+        const selected = chosen.has(option);
+        return <button key={option} type="button" role="option" aria-selected={selected}
+          className={`preview-csv-filter-option${selected ? ' preview-csv-filter-option-on' : ''}`}
+          onClick={() => {
+            const values = selected ? value.values.filter((item) => item !== option) : [...value.values, option];
+            onChange({ text: '', values });
+          }}>{option}</button>;
+      })}
+    </div>}
+  </div>;
+}
+
+// A CSV page shows the parsed table; filtering changes only the view, while edits to cells or rows and columns
+// write the table back to the file. Clicking or dragging selects cells.
+function CsvPage({ text, file }: { text: string; file: FileClick }) {
+  const [doc, setDoc] = useState(() => parseCsv(text));
+  const docRef = useRef(doc);
+  docRef.current = doc;
+  const gridRef = useRef<HTMLDivElement>(null);
+  const [saving, setSaving] = useState(false);
+  const busy = useRef(false);
+  const skipNextEditCommit = useRef(false);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
+  const [openFilter, setOpenFilter] = useState<{ col: number; x: number; y: number } | null>(null);
+  const [selection, setSelection] = useState<CsvSelection | null>(null);
+  const selectionRef = useRef<CsvSelection | null>(null);
+  const selectingRef = useRef(false);
+  const undoStack = useRef<Array<{ doc: CsvDocument; filters: ColumnFiltersState }>>([]);
+  const [copiedCount, setCopiedCount] = useState<number | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [drag, setDrag] = useState<CsvDrag | null>(null);
+  const dragRef = useRef<CsvDrag | null>(null);
+  const [drop, setDrop] = useState<CsvDrop | null>(null);
+  const [menu, setMenu] = useState<CsvMenu | null>(null);
+  const [editing, setEditing] = useState<{ fileRow: number; col: number; value: string } | null>(null);
+  const focusGrid = () => {
+    const active = document.activeElement;
+    if (active === null || active === document.body || gridRef.current?.contains(active)) {
+      gridRef.current?.focus({ preventScroll: true });
+    }
+  };
+  const focusGridAfterOverlay = () => {
+    const active = document.activeElement;
+    const inEditor = active instanceof Element && active.closest('.preview-csv-editor') !== null;
+    if (active === null || active === document.body || (gridRef.current?.contains(active) && !inEditor)) {
+      gridRef.current?.focus({ preventScroll: true });
+    }
+  };
+
+  useEffect(() => {
+    const next = parseCsv(text);
+    const current = docRef.current;
+    if (JSON.stringify(next.rows) === JSON.stringify(current.rows)
+      && next.delimiter === current.delimiter && next.lineEnding === current.lineEnding
+      && next.trailingNewline === current.trailingNewline && next.bom === current.bom) return;
+    undoStack.current = [];
+    skipNextEditCommit.current = true;
+    focusGrid();
+    skipNextEditCommit.current = false;
+    docRef.current = next;
+    setDoc(next);
+    setEditing(null);
+    setCopiedCount(null);
+    dragRef.current = null;
+    setDrag(null);
+    setDrop(null);
+    setMenu(null);
+    setOpenFilter(null);
+    const nextColumns = next.rows.reduce((width, row) => Math.max(width, row.length), 0);
+    setColumnFilters((filters) => filters.filter((filter) => Number(filter.id.slice(4)) < nextColumns));
+  }, [text]);
+  useEffect(() => {
+    selectionRef.current = null;
+    selectingRef.current = false;
+    setSelection(null);
+  }, [text, columnFilters]);
+  useEffect(() => () => { clearTimeout(copyTimer.current); }, []);
+  useEffect(() => {
+    const up = () => { selectingRef.current = false; };
+    window.addEventListener('mouseup', up);
+    return () => window.removeEventListener('mouseup', up);
+  }, []);
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const outsideDown = () => {
+      focusGrid();
+      setMenu(null);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.isComposing || event.key !== 'Escape') return;
+      focusGrid();
+      setMenu(null);
+    };
+    window.addEventListener('pointerdown', outsideDown);
+    window.addEventListener('keydown', key);
+    window.addEventListener('blur', close);
+    return () => {
+      window.removeEventListener('pointerdown', outsideDown);
+      window.removeEventListener('keydown', key);
+      window.removeEventListener('blur', close);
+    };
+  }, [menu]);
+  useEffect(() => {
+    if (openFilter === null) return;
+    const down = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      if (target?.closest(`[data-csv-filter="${openFilter.col}"]`)) return;
+      focusGrid();
+      setOpenFilter(null);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.isComposing || event.key !== 'Escape') return;
+      focusGrid();
+      setOpenFilter(null);
+    };
+    window.addEventListener('pointerdown', down);
+    window.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('pointerdown', down);
+      window.removeEventListener('keydown', key);
+    };
+  }, [openFilter]);
+
+  const columnsCount = useMemo(
+    () => doc.rows.reduce((width, row) => Math.max(width, row.length), 0),
+    [doc.rows],
+  );
+  const headers = useMemo(
+    () => Array.from({ length: columnsCount }, (_, col) => doc.rows[0]?.[col] || `列 ${col + 1}`),
+    [columnsCount, doc.rows],
+  );
+  const data = useMemo(
+    () => doc.rows.slice(1).map((cells, offset) => ({ fileRow: offset + 1, cells })),
+    [doc.rows],
+  );
+  const columnOptions = useMemo(() => {
+    const sets = Array.from({ length: columnsCount }, () => new Set<string>());
+    for (const row of data) {
+      for (let col = 0; col < row.cells.length; col += 1) {
+        const value = row.cells[col];
+        if (value) sets[col]?.add(value);
+      }
+    }
+    return sets.map((set) => Array.from(set).sort((a, b) => a.localeCompare(b)));
+  }, [data, columnsCount]);
+  const columns = useMemo<ColumnDef<typeof csvFeatures, CsvRow, any>[]>(
+    () => headers.map((header, col) => csvColumn.accessor((row) => row.cells[col] ?? '', {
+      id: `col-${col}`,
+      header,
+      filterFn: (row, columnId, filterValue) => matchesCsvFilter(row.getValue(columnId), filterValue),
+    })),
+    [headers],
+  );
+  const table = useTable({
+    features: csvFeatures,
+    columns,
+    data,
+    state: { columnFilters },
+    onColumnFiltersChange: setColumnFilters,
+  });
+  const tableRef = useRef(table);
+  tableRef.current = table;
+
+  const save = async (next: CsvDocument, adjustFilters?: (filters: ColumnFiltersState) => ColumnFiltersState) => {
+    if (busy.current) {
+      context.notify.error('正在保存，请稍后再试');
+      return;
+    }
+    busy.current = true;
+    setSaving(true);
+    const previous = docRef.current;
+    const previousFilters = columnFilters;
+    try {
+      const text = serializeCsv(next);
+      await context.ui.request('write', { machine: file.machine, path: file.path, text });
+      const written = parseCsv(text);
+      undoStack.current.push({ doc: previous, filters: previousFilters });
+      if (undoStack.current.length > 100) undoStack.current.shift();
+      docRef.current = written;
+      setDoc(written);
+      if (adjustFilters) setColumnFilters(adjustFilters);
+    } catch (problem) {
+      context.notify.error((problem as Error).message);
+    } finally {
+      busy.current = false;
+      setSaving(false);
+    }
+  };
+  const undo = async () => {
+    if (busy.current) {
+      context.notify.error('正在保存，请稍后再试');
+      return;
+    }
+    const snapshot = undoStack.current.pop();
+    if (!snapshot) return;
+    busy.current = true;
+    setSaving(true);
+    setEditing(null);
+    setMenu(null);
+    setOpenFilter(null);
+    selectionRef.current = null;
+    selectingRef.current = false;
+    setSelection(null);
+    setCopiedCount(null);
+    try {
+      const text = serializeCsv(snapshot.doc);
+      await context.ui.request('write', { machine: file.machine, path: file.path, text });
+      const written = parseCsv(text);
+      docRef.current = written;
+      setDoc(written);
+      setColumnFilters(snapshot.filters);
+    } catch (problem) {
+      undoStack.current.push(snapshot);
+      context.notify.error((problem as Error).message);
+    } finally {
+      busy.current = false;
+      setSaving(false);
+    }
+  };
+  const getColumnFilter = (col: number): CsvFilterValue => {
+    const found = columnFilters.find((filter) => filter.id === `col-${col}`);
+    return (found?.value as CsvFilterValue | undefined) ?? emptyCsvFilter();
+  };
+  const setColumnFilter = (col: number, value: CsvFilterValue) => {
+    const id = `col-${col}`;
+    setColumnFilters((filters) => {
+      const rest = filters.filter((filter) => filter.id !== id);
+      return isCsvFilterActive(value) ? [...rest, { id, value }] : rest;
+    });
+  };
+  const startEdit = (fileRow: number, col: number, value: string) => {
+    if (busy.current) {
+      context.notify.error('正在保存，请稍后再试');
+      return;
+    }
+    selectingRef.current = false;
+    selectionRef.current = null;
+    setSelection(null);
+    setCopiedCount(null);
+    setOpenFilter(null);
+    setMenu(null);
+    setEditing({ fileRow, col, value });
+  };
+  const commitEdit = (value: string) => {
+    if (!editing) return true;
+    if (skipNextEditCommit.current) {
+      skipNextEditCommit.current = false;
+      return true;
+    }
+    if (busy.current) {
+      context.notify.error('正在保存，请稍后再试');
+      return false;
+    }
+    const { fileRow, col } = editing;
+    focusGrid();
+    setEditing(null);
+    if ((doc.rows[fileRow]?.[col] ?? '') === value) return true;
+    const rows = doc.rows.map((cells, index) => {
+      if (index !== fileRow) return cells;
+      const next = cells.slice();
+      while (next.length <= col) next.push('');
+      next[col] = value;
+      return next;
+    });
+    void save({ ...doc, rows });
+    return true;
+  };
+  const cancelEdit = () => {
+    focusGrid();
+    setEditing(null);
+  };
+  const removeRow = (fileRow: number) => {
+    setEditing(null);
+    selectingRef.current = false;
+    selectionRef.current = null;
+    setSelection(null);
+    setCopiedCount(null);
+    void save({ ...doc, rows: doc.rows.filter((_, index) => index !== fileRow) });
+  };
+  const insertRow = (fileRow: number, side: -1 | 1) => {
+    const insertFileRow = fileRow + (side > 0 ? 1 : 0);
+    if (insertFileRow < 1 || insertFileRow > doc.rows.length) return;
+    const rows = doc.rows.slice();
+    rows.splice(insertFileRow, 0, Array.from({ length: columnsCount }, () => ''));
+    setEditing(null);
+    selectingRef.current = false;
+    selectionRef.current = null;
+    setSelection(null);
+    setCopiedCount(null);
+    void save({ ...doc, rows });
+  };
+  const moveRowTo = (fromFileRow: number, insertFileRow: number) => {
+    const destinationFileRow = fromFileRow < insertFileRow ? insertFileRow - 1 : insertFileRow;
+    if (fromFileRow < 1 || fromFileRow >= doc.rows.length || destinationFileRow < 1 || destinationFileRow >= doc.rows.length || destinationFileRow === fromFileRow) return;
+    const rows = doc.rows.slice();
+    const [moved] = rows.splice(fromFileRow, 1);
+    rows.splice(destinationFileRow, 0, moved);
+    setEditing(null);
+    selectingRef.current = false;
+    selectionRef.current = null;
+    setSelection(null);
+    setCopiedCount(null);
+    void save({ ...doc, rows });
+  };
+  const removeColumn = (col: number) => {
+    if (columnsCount <= 1) return;
+    setEditing(null);
+    setOpenFilter(null);
+    selectingRef.current = false;
+    selectionRef.current = null;
+    setSelection(null);
+    setCopiedCount(null);
+    const next = {
+      ...doc,
+      rows: doc.rows.map((row) => {
+        if (col >= row.length) return row;
+        const cells = [...row.slice(0, col), ...row.slice(col + 1)];
+        return cells.length === 0 ? [''] : cells;
+      }),
+    };
+    void save(next, (filters) => remapColumnFilters(filters, (movedCol) => movedCol === col ? null : movedCol > col ? movedCol - 1 : movedCol));
+  };
+  const insertColumn = (col: number, side: -1 | 1) => {
+    const insertCol = col + (side > 0 ? 1 : 0);
+    if (insertCol < 0 || insertCol > columnsCount) return;
+    setEditing(null);
+    setOpenFilter(null);
+    selectingRef.current = false;
+    selectionRef.current = null;
+    setSelection(null);
+    setCopiedCount(null);
+    const rows = doc.rows.map((row) => {
+      if (insertCol < row.length) return [...row.slice(0, insertCol), '', ...row.slice(insertCol)];
+      return insertCol === columnsCount && row.length === columnsCount ? [...row, ''] : row;
+    });
+    void save({ ...doc, rows }, (filters) => remapColumnFilters(filters, (movedCol) => movedCol >= insertCol ? movedCol + 1 : movedCol));
+  };
+  const moveColumnTo = (fromCol: number, insertCol: number) => {
+    if (fromCol < 0 || fromCol >= columnsCount) return;
+    const destinationCol = fromCol < insertCol ? insertCol - 1 : insertCol;
+    if (destinationCol === fromCol) return;
+    setEditing(null);
+    setOpenFilter(null);
+    selectingRef.current = false;
+    selectionRef.current = null;
+    setSelection(null);
+    setCopiedCount(null);
+    const order = Array.from({ length: columnsCount }, (_, col) => col);
+    const [moved] = order.splice(fromCol, 1);
+    order.splice(destinationCol, 0, moved);
+    const destinations = new Map(order.map((old, col) => [old, col]));
+    const rows = doc.rows.map((row) => {
+      let length = 0;
+      order.forEach((old, col) => { if (old < row.length) length = col + 1; });
+      return order.slice(0, length).map((old) => old < row.length ? row[old] ?? '' : '');
+    });
+    void save({ ...doc, rows }, (filters) => remapColumnFilters(filters, (movedCol) => destinations.get(movedCol) ?? null));
+  };
+  const startDrag = (event: ReactDragEvent<Element>, next: CsvDrag) => {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', '');
+    dragRef.current = next;
+    setDrag(next);
+    setMenu(null);
+  };
+  const endDrag = () => {
+    dragRef.current = null;
+    setDrag(null);
+    setDrop(null);
+  };
+  const rowDragOver = (event: ReactDragEvent<HTMLTableRowElement>, fileRow: number) => {
+    if (dragRef.current?.axis !== 'row') return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    const box = event.currentTarget.getBoundingClientRect();
+    const side = event.clientY < box.top + box.height / 2 ? 'before' : 'after';
+    setDrop((current) => current?.axis === 'row' && current.fileRow === fileRow && current.side === side ? current : { axis: 'row', fileRow, side });
+  };
+  const dropRow = (event: ReactDragEvent<HTMLTableRowElement>, fileRow: number) => {
+    const current = dragRef.current;
+    if (current?.axis !== 'row') return;
+    event.preventDefault();
+    const box = event.currentTarget.getBoundingClientRect();
+    const side = event.clientY < box.top + box.height / 2 ? 'before' : 'after';
+    moveRowTo(current.fileRow, side === 'before' ? fileRow : fileRow + 1);
+    endDrag();
+  };
+  const columnDragOver = (event: ReactDragEvent<HTMLTableCellElement>, col: number) => {
+    if (dragRef.current?.axis !== 'column') return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    const box = event.currentTarget.getBoundingClientRect();
+    const side = event.clientX < box.left + box.width / 2 ? 'before' : 'after';
+    setDrop((current) => current?.axis === 'column' && current.col === col && current.side === side ? current : { axis: 'column', col, side });
+  };
+  const dropColumn = (event: ReactDragEvent<HTMLTableCellElement>, col: number) => {
+    const current = dragRef.current;
+    if (current?.axis !== 'column') return;
+    event.preventDefault();
+    const box = event.currentTarget.getBoundingClientRect();
+    const side = event.clientX < box.left + box.width / 2 ? 'before' : 'after';
+    moveColumnTo(current.col, side === 'before' ? col : col + 1);
+    endDrag();
+  };
+  const selectionContent = (range: CsvSelection) => {
+    const rows = table.getRowModel().rows;
+    const visibleRowStart = Math.max(0, Math.min(range.anchor.visibleRow, range.focus.visibleRow));
+    const visibleRowEnd = Math.min(rows.length - 1, Math.max(range.anchor.visibleRow, range.focus.visibleRow));
+    const colStart = Math.max(0, Math.min(range.anchor.col, range.focus.col));
+    const colEnd = Math.min(columnsCount - 1, Math.max(range.anchor.col, range.focus.col));
+    if (visibleRowStart > visibleRowEnd || colStart > colEnd) return null;
+    const lines: string[] = [];
+    for (let visibleRow = visibleRowStart; visibleRow <= visibleRowEnd; visibleRow += 1) {
+      const cells = rows[visibleRow].original.cells;
+      const values: string[] = [];
+      for (let col = colStart; col <= colEnd; col += 1) values.push(tsvField(cells[col] ?? ''));
+      lines.push(values.join('\t'));
+    }
+    return { text: lines.join('\n'), count: (visibleRowEnd - visibleRowStart + 1) * (colEnd - colStart + 1) };
+  };
+  const copySelection = async (range: CsvSelection) => {
+    const content = selectionContent(range);
+    if (!content) return;
+    try {
+      await context.ui.request('copy', { text: content.text });
+      setCopiedCount(content.count);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopiedCount(null), 1200);
+    } catch (problem) {
+      context.notify.error((problem as Error).message);
+    }
+  };
+  const pasteCells = (text: string) => {
+    const matrix = parseTsv(text);
+    const range = selectionRef.current;
+    if (!range || matrix.length === 0) return;
+    const visibleRows = tableRef.current.getRowModel().rows;
+    const visibleRowStart = Math.min(range.anchor.visibleRow, range.focus.visibleRow);
+    const colStart = Math.min(range.anchor.col, range.focus.col);
+    const width = matrix.reduce((widest, row) => Math.max(widest, row.length), 0);
+    if (width === 0) return;
+    const current = docRef.current;
+    const currentColumns = current.rows.reduce((widest, row) => Math.max(widest, row.length), 0);
+    const requiredColumns = Math.max(currentColumns, colStart + width);
+    const rows = current.rows.map((row) => row.slice());
+    if (requiredColumns > currentColumns && rows[0]) {
+      while (rows[0].length < requiredColumns) rows[0].push('');
+    }
+    for (let offset = 0; offset < matrix.length; offset += 1) {
+      const values = matrix[offset];
+      const visible = visibleRows[visibleRowStart + offset];
+      let fileRow: number;
+      if (visible) {
+        fileRow = visible.original.fileRow;
+      } else {
+        fileRow = rows.length;
+        rows.push([]);
+      }
+      const cells = rows[fileRow];
+      while (cells.length < colStart + values.length) cells.push('');
+      values.forEach((value, colOffset) => { cells[colStart + colOffset] = value; });
+    }
+    void save({ ...current, rows });
+  };
+  const clearSelection = (range: CsvSelection) => {
+    const visibleRows = table.getRowModel().rows;
+    const visibleRowStart = Math.max(0, Math.min(range.anchor.visibleRow, range.focus.visibleRow));
+    const visibleRowEnd = Math.min(visibleRows.length - 1, Math.max(range.anchor.visibleRow, range.focus.visibleRow));
+    const colStart = Math.max(0, Math.min(range.anchor.col, range.focus.col));
+    const colEnd = Math.min(columnsCount - 1, Math.max(range.anchor.col, range.focus.col));
+    if (visibleRowStart > visibleRowEnd || colStart > colEnd) return;
+    const changes = new Map<number, string[]>();
+    let changed = false;
+    for (let visibleRow = visibleRowStart; visibleRow <= visibleRowEnd; visibleRow += 1) {
+      const visible = visibleRows[visibleRow];
+      if (!visible) continue;
+      const fileRow = visible.original.fileRow;
+      const source = doc.rows[fileRow] ?? [];
+      const cells = source.slice();
+      let rowChanged = false;
+      for (let col = colStart; col <= Math.min(colEnd, cells.length - 1); col += 1) {
+        if (cells[col] === '') continue;
+        cells[col] = '';
+        rowChanged = true;
+        changed = true;
+      }
+      if (rowChanged) changes.set(fileRow, cells);
+    }
+    if (!changed) return;
+    const rows = doc.rows.map((cells, index) => changes.get(index) ?? cells);
+    void save({ ...doc, rows });
+  };
+  const keyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget) return;
+    if (event.key === 'Backspace' || event.key === 'Delete') {
+      const range = selectionRef.current;
+      if (!range) return;
+      event.preventDefault();
+      clearSelection(range);
+      return;
+    }
+    if (!(event.metaKey || event.ctrlKey)) return;
+    const shortcut = event.key.toLowerCase();
+    if (shortcut !== 'c' && shortcut !== 'v' && shortcut !== 'z') return;
+    if (shortcut === 'z') {
+      if (event.shiftKey) return;
+      event.preventDefault();
+      void undo();
+      return;
+    }
+    const range = selectionRef.current;
+    if (!range) return;
+    event.preventDefault();
+    if (shortcut === 'c') {
+      void copySelection(range);
+      return;
+    }
+    void context.ui.request<string>('paste').then((clipboard) => {
+      if (typeof clipboard === 'string') pasteCells(clipboard);
+    }).catch((problem) => context.notify.error((problem as Error).message));
+  };
+  const copy = (event: ReactClipboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget) return;
+    const range = selectionRef.current;
+    if (!range) return;
+    const content = selectionContent(range);
+    if (!content) return;
+    event.preventDefault();
+    event.clipboardData?.setData('text/plain', content.text);
+    void copySelection(range);
+  };
+  const paste = (event: ReactClipboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget) return;
+    const range = selectionRef.current;
+    if (!range) return;
+    event.preventDefault();
+    const clipboard = event.clipboardData?.getData('text/plain') ?? '';
+    if (clipboard !== '') {
+      pasteCells(clipboard);
+      return;
+    }
+    void context.ui.request<string>('paste').then((value) => {
+      if (typeof value === 'string' && value !== '') pasteCells(value);
+    }).catch((problem) => context.notify.error((problem as Error).message));
+  };
+  const filtering = columnFilters.some((filter) => isCsvFilterActive(filter.value as CsvFilterValue));
+  const selectionBounds = selection ? {
+    visibleRowStart: Math.min(selection.anchor.visibleRow, selection.focus.visibleRow),
+    visibleRowEnd: Math.max(selection.anchor.visibleRow, selection.focus.visibleRow),
+    colStart: Math.min(selection.anchor.col, selection.focus.col),
+    colEnd: Math.max(selection.anchor.col, selection.focus.col),
+  } : null;
+  const openMenu = (target: { kind: 'row'; fileRow: number } | { kind: 'column'; col: number }, x: number, y: number) => {
+    setOpenFilter(null);
+    setMenu({ ...target, x: Math.max(4, Math.min(x, window.innerWidth - 150)), y: Math.max(4, Math.min(y, window.innerHeight - 140)) });
+  };
+  const openColumnFilter = (col: number, target: Element) => {
+    if (openFilter?.col === col) {
+      focusGrid();
+      setOpenFilter(null);
+      return;
+    }
+    const rect = target.getBoundingClientRect();
+    setOpenFilter({
+      col,
+      x: Math.max(8, Math.min(rect.left, window.innerWidth - 280)),
+      y: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 260)),
+    });
+  };
+
+  const status = (saving || copiedCount !== null) ? <div className="preview-csv-status" aria-live="polite">
+    <span className={`preview-csv-count${copiedCount !== null ? ' preview-csv-count-copied' : ''}`}>
+      {saving ? '保存中…' : `已复制 ${copiedCount} 个单元格`}
+    </span>
+  </div> : null;
+
+  if (doc.rows.length === 0) return <div className="preview-csv">{status}<div className="preview-csv-empty">空 CSV</div></div>;
+
+  return <div className="preview-csv" ref={gridRef} tabIndex={-1} onKeyDown={keyDown} onCopy={copy} onPaste={paste}>
+    {status}
+    <div className="preview-csv-scroll" onScroll={() => { focusGridAfterOverlay(); setMenu(null); setOpenFilter(null); }}>
+      <table>
+        <thead>
+          {table.getHeaderGroups().map((group) => <tr key={group.id}>
+            {group.headers.map((header) => {
+              const col = Number(header.column.id.slice(4));
+              const name = String(header.column.columnDef.header ?? `列 ${col + 1}`);
+              const dragging = drag?.axis === 'column' && drag.col === col;
+              const colDropSide = drop?.axis === 'column' && drop.col === col ? drop.side : undefined;
+              const editingHeader = editing?.fileRow === 0 && editing.col === col;
+              const classes = `${col === 0 ? ' preview-csv-first-cell' : ''}${editingHeader ? ' preview-csv-editing-cell' : ''}${dragging ? ' preview-csv-dragging' : ''}${colDropSide ? ` preview-csv-col-drop-${colDropSide}` : ''}`.trim();
+              return <th key={header.id} className={classes || undefined}
+                onDragOver={(event) => columnDragOver(event, col)} onDrop={(event) => dropColumn(event, col)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  openMenu({ kind: 'column', col }, event.clientX, event.clientY);
+                }}
+                onDoubleClick={(event) => {
+                  if ((event.target as HTMLElement).closest('button, .preview-csv-editor, .preview-csv-grip')) return;
+                  startEdit(0, col, doc.rows[0]?.[col] ?? '');
+                }}>
+                <div className="preview-csv-col-head">
+                  {editingHeader
+                    ? <CsvCellEditor header initial={editing.value} onCommit={commitEdit} onCancel={cancelEdit} />
+                    : <span className="preview-csv-col-name" title={name}>{name}</span>}
+                  <button className={`preview-csv-filter-btn${isCsvFilterActive(getColumnFilter(col)) ? ' preview-csv-filter-btn-active' : ''}${openFilter?.col === col ? ' preview-csv-filter-btn-open' : ''}`}
+                    type="button" data-csv-filter={col} aria-label={`过滤列 ${name}`} aria-expanded={openFilter?.col === col}
+                    title={isCsvFilterActive(getColumnFilter(col)) ? '过滤该列（已启用）' : '过滤该列'}
+                    onClick={(event) => openColumnFilter(col, event.currentTarget)}>
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12l-4.5 5v4.5l-3 1V8z" /></svg>
+                  </button>
+                </div>
+                <span className={`preview-csv-grip preview-csv-grip-col${saving ? ' preview-csv-grip-disabled' : ''}`} draggable={!saving}
+                  role="button" aria-label={`拖动列 ${name}`} aria-disabled={saving}
+                  title={saving ? '保存中' : '拖动以移动该列'}
+                  onDragStart={(event) => startDrag(event, { axis: 'column', col })} onDragEnd={endDrag}>
+                  <i /><i /><i />
+                </span>
+              </th>;
+            })}
+          </tr>)}
+        </thead>
+        <tbody>
+          {table.getRowModel().rows.map((row, visibleRow) => {
+            const fileRow = row.original.fileRow;
+            const dragging = drag?.axis === 'row' && drag.fileRow === fileRow;
+            const dropSide = drop?.axis === 'row' && drop.fileRow === fileRow ? drop.side : undefined;
+            const classes = `${dragging ? ' preview-csv-dragging' : ''}${dropSide ? ` preview-csv-drop-${dropSide}` : ''}`.trim();
+            return <tr key={row.id} className={classes || undefined}
+              onDragOver={(event) => rowDragOver(event, fileRow)} onDrop={(event) => dropRow(event, fileRow)}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                openMenu({ kind: 'row', fileRow }, event.clientX, event.clientY);
+              }}>
+              {row.getAllCells().map((cell) => {
+                const col = Number(cell.column.id.slice(4));
+                const value = String(cell.getValue() ?? '');
+                const isEditing = editing?.fileRow === fileRow && editing.col === col;
+                const selected = selectionBounds !== null
+                  && visibleRow >= selectionBounds.visibleRowStart && visibleRow <= selectionBounds.visibleRowEnd
+                  && col >= selectionBounds.colStart && col <= selectionBounds.colEnd;
+                const selTop = selected && selectionBounds !== null && visibleRow === selectionBounds.visibleRowStart;
+                const selBottom = selected && selectionBounds !== null && visibleRow === selectionBounds.visibleRowEnd;
+                const selLeft = selected && selectionBounds !== null && col === selectionBounds.colStart;
+                const selRight = selected && selectionBounds !== null && col === selectionBounds.colEnd;
+                const colDropSide = drop?.axis === 'column' && drop.col === col ? drop.side : undefined;
+                const className = [
+                  'preview-csv-cell',
+                  col === 0 ? 'preview-csv-first-cell' : '',
+                  isEditing ? 'preview-csv-editing-cell' : '',
+                  selected ? 'preview-csv-selected' : '',
+                  selTop ? 'preview-csv-sel-top' : '',
+                  selBottom ? 'preview-csv-sel-bottom' : '',
+                  selLeft ? 'preview-csv-sel-left' : '',
+                  selRight ? 'preview-csv-sel-right' : '',
+                  colDropSide ? `preview-csv-col-drop-${colDropSide}` : '',
+                  selected && copiedCount !== null ? 'preview-csv-copied' : '',
+                ].filter(Boolean).join(' ');
+                return <td key={cell.id} className={className}
+                  title={value ? `${value}\n点击或拖动选择，双击编辑` : '点击或拖动选择，双击编辑'}
+                  onMouseDown={(event) => {
+                    if ((event.target as HTMLElement).closest('.preview-csv-editor')) return;
+                    if (event.button !== 0) return;
+                    event.preventDefault();
+                    gridRef.current?.focus({ preventScroll: true });
+                    const point = { visibleRow, col };
+                    const range = { anchor: point, focus: point };
+                    selectingRef.current = true;
+                    selectionRef.current = range;
+                    setCopiedCount(null);
+                    setSelection(range);
+                  }}
+                  onMouseEnter={() => {
+                    if (!selectingRef.current) return;
+                    const current = selectionRef.current;
+                    if (!current || (current.focus.visibleRow === visibleRow && current.focus.col === col)) return;
+                    const range = { anchor: current.anchor, focus: { visibleRow, col } };
+                    selectionRef.current = range;
+                    setSelection(range);
+                  }}
+                  onDoubleClick={(event) => {
+                    if ((event.target as HTMLElement).closest('.preview-csv-editor, .preview-csv-grip')) return;
+                    startEdit(fileRow, col, value);
+                  }}>
+                  {isEditing
+                    ? <CsvCellEditor initial={editing.value} onCommit={commitEdit} onCancel={cancelEdit} />
+                    : <>
+                      {col === 0 && <span className={`preview-csv-grip preview-csv-grip-row${saving || filtering ? ' preview-csv-grip-disabled' : ''}`}
+                        draggable={!saving && !filtering} role="button" aria-label={`拖动行 ${fileRow}`}
+                        aria-disabled={saving || filtering}
+                        title={saving ? '保存中' : filtering ? '清除过滤后可拖动该行' : '拖动以移动该行'}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        onDragStart={(event) => startDrag(event, { axis: 'row', fileRow })} onDragEnd={endDrag}>
+                        <i /><i /><i />
+                      </span>}
+                      {value}
+                    </>}
+                </td>;
+              })}
+            </tr>;
+          })}
+          {table.getRowModel().rows.length === 0 && <tr className="preview-csv-empty-row"><td colSpan={columnsCount}>{data.length === 0 ? '没有数据行' : '没有匹配的行'}</td></tr>}
+        </tbody>
+      </table>
+    </div>
+    {menu && <div className="preview-csv-menu" role="menu" style={{ left: menu.x, top: menu.y }}
+      onPointerDown={(event) => event.stopPropagation()} onContextMenu={(event) => event.preventDefault()}>
+      {menu.kind === 'row' ? <>
+        <button className="preview-csv-menu-item" type="button" role="menuitem" disabled={saving}
+          onClick={() => { insertRow(menu.fileRow, -1); focusGrid(); setMenu(null); }}>向上插入一行</button>
+        <button className="preview-csv-menu-item" type="button" role="menuitem" disabled={saving}
+          onClick={() => { insertRow(menu.fileRow, 1); focusGrid(); setMenu(null); }}>向下插入一行</button>
+        <div className="preview-csv-menu-sep" role="separator" />
+        <button className="preview-csv-menu-item preview-csv-menu-danger" type="button" role="menuitem" disabled={saving}
+          onClick={() => { removeRow(menu.fileRow); focusGrid(); setMenu(null); }}>删除行</button>
+      </> : <>
+        <button className="preview-csv-menu-item" type="button" role="menuitem" disabled={saving}
+          onClick={() => { insertColumn(menu.col, -1); focusGrid(); setMenu(null); }}>左侧插入列</button>
+        <button className="preview-csv-menu-item" type="button" role="menuitem" disabled={saving}
+          onClick={() => { insertColumn(menu.col, 1); focusGrid(); setMenu(null); }}>右侧插入列</button>
+        <div className="preview-csv-menu-sep" role="separator" />
+        <button className="preview-csv-menu-item preview-csv-menu-danger" type="button" role="menuitem"
+          disabled={saving || columnsCount <= 1} onClick={() => { removeColumn(menu.col); focusGrid(); setMenu(null); }}>删除列</button>
+      </>}
+    </div>}
+    {openFilter && <div className="preview-csv-filter-popover" data-csv-filter={openFilter.col} style={{ left: openFilter.x, top: openFilter.y }}>
+      <CsvFilterField label={headers[openFilter.col] ?? `列 ${openFilter.col + 1}`} value={getColumnFilter(openFilter.col)}
+        options={columnOptions[openFilter.col] ?? []} onChange={(value) => setColumnFilter(openFilter.col, value)}
+        onDone={() => { focusGrid(); setOpenFilter(null); }} />
+      <div className="preview-csv-filter-foot">
+        <button className="preview-csv-filter-action" type="button" disabled={!isCsvFilterActive(getColumnFilter(openFilter.col))}
+          onClick={() => setColumnFilter(openFilter.col, emptyCsvFilter())}>清除</button>
+        <button className="preview-csv-filter-action" type="button" onClick={() => { focusGrid(); setOpenFilter(null); }}>完成</button>
+      </div>
+    </div>}
+  </div>;
 }
 
 // A changed picture is decoded before it replaces the one on screen, so the old picture stays up until the decode attempt settles.
