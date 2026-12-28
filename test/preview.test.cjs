@@ -167,7 +167,7 @@ test('a CSV page filters rows and deletes rows and columns back to the file', { 
   await grid.locator('table').waitFor();
   assert.equal(await grid.getByRole('textbox', { name: '过滤 role' }).count(), 0);
   assert.equal(await grid.locator('.preview-csv-count').count(), 0);
-  const bodyRows = () => grid.locator('tbody tr:not(.preview-csv-empty-row)').count();
+  const bodyRows = () => grid.locator('tbody tr').count();
   writeFileSync(written, 'name,role,city\nAlice,dev,Paris\nBob,ops,Berlin\nCara,dev,Paris\nDan,qa,Rome\n');
   await until(async () => (await bodyRows()) === 4);
   await until(async () => (await grid.locator('td.preview-csv-cell').filter({ hasText: /^Dan$/ }).count()) === 1);
@@ -248,6 +248,55 @@ test('a CSV page filters rows and deletes rows and columns back to the file', { 
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
   await until(async () => readFileSync(written, 'utf8') === 'a\n\n');
   await until(async () => (await grid.locator('td.preview-csv-cell').filter({ hasText: /^x$/ }).count()) === 0);
+
+  writeFileSync(written, '');
+  await until(async () => (await grid.locator('.preview-csv-empty').count()) === 1);
+  await grid.getByRole('button', { name: '新增行', exact: true }).click();
+  await until(async () => readFileSync(written, 'utf8') === '\n\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === '列 1' && (await bodyRows()) === 1);
+  await page.waitForTimeout(300);
+
+  writeFileSync(written, '');
+  await until(async () => (await grid.locator('.preview-csv-empty').count()) === 1);
+  await grid.getByRole('button', { name: '新增列', exact: true }).click();
+  await until(async () => readFileSync(written, 'utf8') === '\n');
+  await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === '列 1' && (await bodyRows()) === 0);
+  const singleHeader = grid.locator('thead th').first();
+  const singleResizer = grid.getByRole('separator', { name: '调整列 列 1 宽度' });
+  const singleBox = await singleResizer.boundingBox();
+  await page.mouse.move(singleBox.x + singleBox.width / 2, singleBox.y + singleBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(singleBox.x - 500, singleBox.y + singleBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await until(async () => Math.abs((await singleHeader.boundingBox()).width - 72) < 1);
+  await grid.getByRole('button', { name: '新增行', exact: true }).click();
+  await until(async () => readFileSync(written, 'utf8') === '\n\n');
+  await until(async () => (await bodyRows()) === 1);
+  assert.ok(Math.abs((await grid.locator('thead th').first().boundingBox()).width - 72) < 1);
+
+  const pasteTwoColumns = () => page.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'P\tQ');
+    document.activeElement?.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await grid.locator('tbody tr td.preview-csv-cell').first().click();
+  await pasteTwoColumns();
+  await until(async () => readFileSync(written, 'utf8') === ',\nP,Q\n');
+  const secondHeader = grid.locator('thead th').nth(1);
+  const secondInitialWidth = (await secondHeader.boundingBox()).width;
+  const secondResizer = grid.getByRole('separator', { name: '调整列 列 2 宽度' });
+  const secondResizeBox = await secondResizer.boundingBox();
+  await page.mouse.move(secondResizeBox.x + secondResizeBox.width / 2, secondResizeBox.y + secondResizeBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(secondResizeBox.x + secondResizeBox.width / 2 + 80, secondResizeBox.y + secondResizeBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await until(async () => (await secondHeader.boundingBox()).width > secondInitialWidth + 60);
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === '\n\n');
+  await grid.locator('tbody tr td.preview-csv-cell').first().click();
+  await pasteTwoColumns();
+  await until(async () => readFileSync(written, 'utf8') === ',\nP,Q\n');
+  assert.ok(Math.abs((await grid.locator('thead th').nth(1).boundingBox()).width - secondInitialWidth) < 2);
   assert.deepEqual(errors, []);
 }));
 
@@ -273,6 +322,17 @@ test('a CSV page copies a cell, inserts rows and drags rows and columns back to 
   await page.keyboard.press(copyKey);
   await until(async () => await desktop.evaluate(({ clipboard }) => clipboard.readText()) === 'dev');
   await grid.locator('.preview-csv-copied').waitFor();
+  await desktop.evaluate(({ clipboard }) => clipboard.writeText('native-stale'));
+  await page.evaluate(() => document.execCommand('copy'));
+  await until(async () => await desktop.evaluate(({ clipboard }) => clipboard.readText()) === 'dev');
+  await page.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'native');
+    document.activeElement?.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await until(async () => readFileSync(written, 'utf8') === 'name,role\nAlice,native\nBob,ops\nCara,qe\n');
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === original);
 
   const devBox = await grid.getByRole('cell', { name: 'dev', exact: true }).boundingBox();
   const opsBox = await grid.getByRole('cell', { name: 'ops', exact: true }).boundingBox();
@@ -287,29 +347,41 @@ test('a CSV page copies a cell, inserts rows and drags rows and columns back to 
   await page.keyboard.press(copyKey);
   await until(async () => await desktop.evaluate(({ clipboard }) => clipboard.readText()) === 'dev\nops');
 
+  const corner = grid.getByRole('button', { name: '新增行或列' });
+  await corner.click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '新增行' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,role\nAlice,dev\nBob,ops\nCara,qe\n,\n');
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === original);
+  await corner.click({ button: 'right' });
+  await grid.getByRole('menuitem', { name: '新增列' }).click();
+  await until(async () => readFileSync(written, 'utf8') === 'name,role,\nAlice,dev,\nBob,ops,\nCara,qe,\n');
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
+  await until(async () => readFileSync(written, 'utf8') === original);
+
   const bob = () => grid.locator('tbody tr').filter({ hasText: 'Bob' });
   await bob().locator('td.preview-csv-cell').filter({ hasText: /^Bob$/ }).click({ button: 'right' });
   await grid.getByRole('menuitem', { name: '向上插入一行' }).click();
   assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('preview-csv')), true);
   await until(async () => readFileSync(written, 'utf8') === 'name,role\nAlice,dev\n,\nBob,ops\nCara,qe\n');
-  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 4);
+  await until(async () => (await grid.locator('tbody tr').count()) === 4);
   await page.waitForTimeout(300);
   await grid.locator('tbody tr').nth(1).locator('td').first().click({ button: 'right' });
   await grid.getByRole('menuitem', { name: '删除行' }).click();
   await until(async () => readFileSync(written, 'utf8') === original);
-  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 3
+  await until(async () => (await grid.locator('tbody tr').count()) === 3
     && (await grid.getByRole('button', { name: '拖动行 2' }).count()) === 1);
   await page.waitForTimeout(300);
 
   await bob().locator('td.preview-csv-cell').filter({ hasText: /^Bob$/ }).click({ button: 'right' });
   await grid.getByRole('menuitem', { name: '向下插入一行' }).click();
   await until(async () => readFileSync(written, 'utf8') === 'name,role\nAlice,dev\nBob,ops\n,\nCara,qe\n');
-  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 4);
+  await until(async () => (await grid.locator('tbody tr').count()) === 4);
   await page.waitForTimeout(300);
   await grid.locator('tbody tr').nth(2).locator('td').first().click({ button: 'right' });
   await grid.getByRole('menuitem', { name: '删除行' }).click();
   await until(async () => readFileSync(written, 'utf8') === original);
-  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 3
+  await until(async () => (await grid.locator('tbody tr').count()) === 3
     && (await grid.getByRole('button', { name: '拖动行 2' }).count()) === 1);
   await page.waitForTimeout(300);
 
@@ -326,7 +398,7 @@ test('a CSV page copies a cell, inserts rows and drags rows and columns back to 
   await roleInput.press('Enter');
   await until(async () => (await filterButton.getAttribute('aria-expanded')) === 'false');
   assert.match(await filterButton.getAttribute('class'), /preview-csv-filter-btn-active/);
-  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 1);
+  await until(async () => (await grid.locator('tbody tr').count()) === 1);
   assert.equal(await grid.getByRole('button', { name: '拖动行 1' }).getAttribute('aria-disabled'), 'true');
 
   const roleHeader = grid.locator('thead th').nth(1);
@@ -334,13 +406,14 @@ test('a CSV page copies a cell, inserts rows and drags rows and columns back to 
   await grid.getByRole('button', { name: '拖动列 name' }).dragTo(roleHeader, { targetPosition: { x: headerBox.width - 4, y: 10 } });
   await until(async () => readFileSync(written, 'utf8') === 'role,name\nops,Bob\ndev,Alice\nqe,Cara\n');
   await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'role,name');
-  assert.equal(await grid.locator('tbody tr:not(.preview-csv-empty-row)').count(), 1);
+  assert.equal(await grid.locator('tbody tr').count(), 1);
   assert.equal(await grid.locator('td.preview-csv-cell').filter({ hasText: /^ops$/ }).count(), 1);
 
   const nameColumnWidth = (await grid.locator('thead th').nth(1).boundingBox()).width;
   await grid.locator('td.preview-csv-cell').filter({ hasText: /^Bob$/ }).dblclick();
   const cellEditor = grid.locator('textarea.preview-csv-editor');
   await cellEditor.waitFor();
+  assert.equal(await grid.getByRole('button', { name: /^拖动行 \d+$/ }).count(), 0);
   assert.ok(Math.abs((await grid.locator('thead th').nth(1).boundingBox()).width - nameColumnWidth) < 1);
   await cellEditor.fill('Bobby');
   await cellEditor.press('Enter');
@@ -358,17 +431,58 @@ test('a CSV page copies a cell, inserts rows and drags rows and columns back to 
   await until(async () => readFileSync(written, 'utf8') === 'role,full name\nops,Bobby\ndev,Alice\nqe,Cara\n');
   await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'role,full name');
 
+  const roleColumnHeader = grid.locator('thead th').nth(0);
+  const fullNameHeader = grid.locator('thead th').nth(1);
+  const roleWidthBeforeResize = (await roleColumnHeader.boundingBox()).width;
+  const fullNameWidthBeforeRoleResize = (await fullNameHeader.boundingBox()).width;
+  const roleResizer = grid.getByRole('separator', { name: '调整列 role 宽度' });
+  const roleResizeBox = await roleResizer.boundingBox();
+  await page.mouse.move(roleResizeBox.x + roleResizeBox.width / 2, roleResizeBox.y + roleResizeBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(roleResizeBox.x + roleResizeBox.width / 2 - 40, roleResizeBox.y + roleResizeBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await until(async () => (await roleColumnHeader.boundingBox()).width < roleWidthBeforeResize - 20);
+  assert.ok(Math.abs((await fullNameHeader.boundingBox()).width - fullNameWidthBeforeRoleResize) < 2);
+  const roleWidthBeforeFullNameResize = (await roleColumnHeader.boundingBox()).width;
+  const beforeResize = (await fullNameHeader.boundingBox()).width;
+  const resizer = grid.getByRole('separator', { name: '调整列 full name 宽度' });
+  await resizer.dblclick();
+  assert.ok(Math.abs((await fullNameHeader.boundingBox()).width - beforeResize) < 0.5);
+  const resizeBox = await resizer.boundingBox();
+  await page.mouse.move(resizeBox.x + resizeBox.width / 2, resizeBox.y + resizeBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(resizeBox.x + resizeBox.width / 2 - 60, resizeBox.y + resizeBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await until(async () => (await fullNameHeader.boundingBox()).width < beforeResize - 40);
+  assert.ok(Math.abs((await roleColumnHeader.boundingBox()).width - roleWidthBeforeFullNameResize) < 2);
+  const resizedWidth = (await fullNameHeader.boundingBox()).width;
+  const resizedBox = await resizer.boundingBox();
+  await page.mouse.move(resizedBox.x + resizedBox.width / 2, resizedBox.y + resizedBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(resizedBox.x - 400, resizedBox.y + resizedBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await until(async () => {
+    const width = (await fullNameHeader.boundingBox()).width;
+    return width >= 71 && width < resizedWidth - 60;
+  });
+  const minimumWidth = (await fullNameHeader.boundingBox()).width;
+  await grid.locator('.preview-csv-col-name').filter({ hasText: /^full name$/ }).dblclick();
+  const resizedHeaderEditor = grid.locator('input.preview-csv-editor-head');
+  await resizedHeaderEditor.waitFor();
+  assert.ok(Math.abs((await fullNameHeader.boundingBox()).width - minimumWidth) < 1);
+  await resizedHeaderEditor.press('Escape');
+
   await filterButton.click();
   await grid.getByRole('button', { name: '清除' }).click();
   await grid.getByRole('button', { name: '完成' }).click();
-  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 3);
+  await until(async () => (await grid.locator('tbody tr').count()) === 3);
   await desktop.evaluate(({ clipboard }, text) => clipboard.writeText(text), 'A1\tB1\r\nA2\tB2\r\nA3\tB3');
   await panel(page).locator('.preview-path').focus();
   await grid.locator('td.preview-csv-cell').filter({ hasText: /^Alice$/ }).click();
   assert.equal(await desktop.evaluate(({ clipboard }) => clipboard.readText()), 'A1\tB1\r\nA2\tB2\r\nA3\tB3');
   await page.keyboard.press(pasteKey);
   await until(async () => readFileSync(written, 'utf8') === 'role,full name,\nops,Bobby\ndev,A1,B1\nqe,A2,B2\n,A3,B3\n');
-  await until(async () => (await grid.locator('tbody tr:not(.preview-csv-empty-row)').count()) === 4);
+  await until(async () => (await grid.locator('tbody tr').count()) === 4);
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Z' : 'Control+Z');
   await until(async () => readFileSync(written, 'utf8') === 'role,full name\nops,Bobby\ndev,Alice\nqe,Cara\n');
   await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === 'role,full name');
