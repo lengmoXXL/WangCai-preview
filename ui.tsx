@@ -21,6 +21,7 @@ type VisitState = {
   reading?: AbortController;
   timer?: ReturnType<typeof setTimeout>;
   result?: { content: string } | { failed: true };
+  failure?: string;
 };
 type Tab = {
   key: string;
@@ -67,10 +68,13 @@ const refresh = async (tab: Tab, visit: VisitState) => {
     const content = await readContent(visit.file, reading.signal);
     if (reading.signal.aborted) return;
     same = visit.result !== undefined && 'content' in visit.result && visit.result.content === content;
+    visit.failure = undefined;
     visit.result = { content };
   } catch (problem) {
     if (reading.signal.aborted) return;
-    context.notify.error((problem as Error).message);
+    const message = (problem as Error).message;
+    if (!(visit.result && 'failed' in visit.result && visit.failure === message)) context.notify.error(message);
+    visit.failure = message;
     visit.result = { failed: true };
   }
   visit.reading = undefined;
@@ -87,8 +91,10 @@ const scheduleRefresh = (tab: Tab, visit: VisitState) => {
   }, watchDelay);
 };
 
-const watch = (holder: string, file?: FileClick) => {
-  void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).catch((error: Error) => {
+const watch = (holder: string, file?: FileClick, afterWatch?: () => void) => {
+  void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).then(() => {
+    afterWatch?.();
+  }).catch((error: Error) => {
     // Watching only adds auto-refresh; a failed watch leaves the current preview readable and reloadable.
     context.log.warn(`Preview watch: ${error.message}`);
   });
@@ -97,7 +103,10 @@ const watch = (holder: string, file?: FileClick) => {
 const reload = (tab: Tab) => {
   const visit = tab.visit;
   if (!visit?.holder) return;
-  watch(visit.holder, visit.file);
+  watch(visit.holder, visit.file, () => {
+    // A change between the read and the watch becoming active must not be missed.
+    if (tab.visit === visit) scheduleRefresh(tab, visit);
+  });
   if (visit.result && 'failed' in visit.result) {
     visit.result = undefined;
     tab.paint();
@@ -120,7 +129,10 @@ const show = (tab: Tab, file: FileClick) => {
   const visit = tab.visit = { file, holder };
   tab.paint();
   if (holder) {
-    watch(holder, file);
+    watch(holder, file, () => {
+      // A change between the read and the watch becoming active must not be missed.
+      if (tab.visit === visit) scheduleRefresh(tab, visit);
+    });
     void refresh(tab, visit);
   }
 };

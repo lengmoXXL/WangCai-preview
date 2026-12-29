@@ -138,12 +138,13 @@ test('a watch is scoped to the file and tab that requested it', async (t) => {
   app.send(file('/notes.md', 'two'));
   await settled();
   await quiet(app.watches[0]);
-  assert.deepEqual(app.reads.map(read => read.machine.host), ['one', 'two', 'one']);
+  assert.deepEqual(app.reads.map(read => read.machine.host), ['one', 'two', 'two', 'one']);
 
   app.send(file('/other.md', 'two'));
   await settled();
   await quiet(app.watches[1]);
-  assert.equal(app.reads.length, 4);
+  assert.equal(app.reads.length, 6);
+  assert.ok(app.reads.slice(4).every(read => read.machine.host === 'two'));
 });
 
 test('closing a preview releases a watch still connecting and discards a pending link lookup', async (t) => {
@@ -166,6 +167,51 @@ test('closing a preview releases a watch still connecting and discards a pending
   assert.equal(app.reads.length, 1);
   assert.equal(app.watches[0].closed, true);
   assert.equal(app.watches[0].connection.disconnects, 1);
+});
+
+test('a file that changes while its watch connects is read again once the watch is ready', async (t) => {
+  const watch = Promise.withResolvers();
+  const app = preview(t, { watchReady: watch.promise });
+  const tab = app.open('workspace');
+  app.send(file('/notes.md'));
+  await settled();
+  app.finish(0, '# Before watch');
+  await settled();
+  assert.equal(tab.props.shown.content, '# Before watch');
+  watch.resolve();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await settled();
+  assert.equal(app.reads.length, 2);
+  app.finish(1, '# After watch');
+  await settled();
+  assert.equal(tab.props.shown.content, '# After watch');
+});
+
+test('a watch catch-up does not repeat the same read failure', async (t) => {
+  const watch = Promise.withResolvers();
+  const app = preview(t, { watchReady: watch.promise });
+  const tab = app.open('workspace');
+  app.send(file('/missing.md'));
+  await settled();
+  app.reads[0].response.reject(new Error('missing file'));
+  await settled();
+  assert.deepEqual(app.notices, ['missing file']);
+  watch.resolve();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await settled();
+  assert.equal(app.reads.length, 2);
+  app.reads[1].response.reject(new Error('missing file'));
+  await settled();
+  assert.deepEqual(app.notices, ['missing file']);
+  app.watches[0].change();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await settled();
+  assert.equal(app.reads.length, 3);
+  app.finish(2, '# Recovered');
+  await settled();
+  assert.equal(tab.props.shown.content, '# Recovered');
+  assert.equal(tab.props.shown.failed, undefined);
+  assert.deepEqual(app.notices, ['missing file']);
 });
 
 test('a burst of changes is read once, and unchanged content leaves the page as it was', async (t) => {
