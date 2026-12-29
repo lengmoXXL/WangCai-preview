@@ -542,6 +542,8 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   const [selection, setSelection] = useState<CsvSelection | null>(null);
   const selectionRef = useRef<CsvSelection | null>(null);
   const selectingRef = useRef(false);
+  const selectPointer = useRef<{ x: number; y: number } | null>(null);
+  const selectionFrame = useRef<number | undefined>(undefined);
   const resizeRef = useRef<{ col: number; startX: number; width: number; widths: Record<number, number> } | null>(null);
   const [hoverResizeCol, setHoverResizeCol] = useState<number | null>(null);
   const [resizingCol, setResizingCol] = useState<number | null>(null);
@@ -623,9 +625,37 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     searchWasOpen.current = searchOpen;
   }, [searchOpen]);
   useEffect(() => {
-    const up = () => { selectingRef.current = false; };
+    const up = () => {
+      selectingRef.current = false;
+      if (selectionFrame.current !== undefined) {
+        cancelAnimationFrame(selectionFrame.current);
+        selectionFrame.current = undefined;
+      }
+    };
+    const move = (event: MouseEvent) => {
+      if (!selectingRef.current) return;
+      if (event.buttons === 0) {
+        up();
+        return;
+      }
+      selectPointer.current = { x: event.clientX, y: event.clientY };
+    };
+    window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
-    return () => window.removeEventListener('mouseup', up);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    window.addEventListener('blur', up);
+    return () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      window.removeEventListener('blur', up);
+      if (selectionFrame.current !== undefined) {
+        cancelAnimationFrame(selectionFrame.current);
+        selectionFrame.current = undefined;
+      }
+    };
   }, []);
   useEffect(() => {
     if (!menu) return;
@@ -743,15 +773,17 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     const viewport = viewportRef.current;
     if (!viewport || horizontalRange <= 0) return;
     const wheel = (event: WheelEvent) => {
-      const delta = event.shiftKey ? event.deltaY : event.deltaX;
-      if (delta === 0 || (!event.shiftKey && Math.abs(event.deltaX) <= Math.abs(event.deltaY))) return;
-      event.preventDefault();
+      if (!event.shiftKey && Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
+      const delta = event.deltaX || event.deltaY;
+      if (delta === 0) return;
       const hscroll = hscrollRef.current;
       if (!hscroll) return;
       const max = Math.max(0, hscroll.scrollWidth - hscroll.clientWidth);
-      const pan = Math.max(0, Math.min(max, hscroll.scrollLeft + delta));
-      hscroll.scrollLeft = pan;
+      const pan = Math.max(0, Math.min(max, panRef.current + delta));
+      if (pan === panRef.current) return;
+      event.preventDefault();
       panRef.current = pan;
+      hscroll.scrollLeft = pan;
       if (tableElementRef.current) tableElementRef.current.style.marginLeft = pan === 0 ? '' : `-${pan}px`;
     };
     viewport.addEventListener('wheel', wheel, { passive: false });
@@ -1176,6 +1208,80 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     const rows = doc.rows.map((cells, index) => changes.get(index) ?? cells);
     void save({ ...doc, rows });
   };
+  const extendSelection = () => {
+    const pointer = selectPointer.current;
+    const grid = gridRef.current;
+    const viewport = viewportRef.current;
+    const tableElement = tableElementRef.current;
+    const scroller = grid?.querySelector<HTMLElement>('.preview-scroll');
+    if (!pointer || !grid || !viewport || !tableElement || !scroller) return;
+    const scrollBox = scroller.getBoundingClientRect();
+    const viewportBox = viewport.getBoundingClientRect();
+    const contentLeft = viewportBox.left + 16;
+    const contentRight = viewportBox.right;
+    const edge = 24;
+    const maxSpeed = 18;
+    const dx = pointer.x < contentLeft + edge ? -Math.min(maxSpeed, Math.ceil((contentLeft + edge - pointer.x) / edge * maxSpeed))
+      : pointer.x > contentRight - edge ? Math.min(maxSpeed, Math.ceil((pointer.x - (contentRight - edge)) / edge * maxSpeed)) : 0;
+    const dy = pointer.y < scrollBox.top + edge ? -Math.min(maxSpeed, Math.ceil((scrollBox.top + edge - pointer.y) / edge * maxSpeed))
+      : pointer.y > scrollBox.bottom - edge ? Math.min(maxSpeed, Math.ceil((pointer.y - (scrollBox.bottom - edge)) / edge * maxSpeed)) : 0;
+    if (dy !== 0) {
+      const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      scroller.scrollTop = Math.max(0, Math.min(max, scroller.scrollTop + dy));
+    }
+    const hscroll = hscrollRef.current;
+    if (dx !== 0 && hscroll) {
+      const max = Math.max(0, hscroll.scrollWidth - hscroll.clientWidth);
+      const next = Math.max(0, Math.min(max, panRef.current + dx));
+      if (next !== panRef.current) {
+        panRef.current = next;
+        hscroll.scrollLeft = next;
+        tableElement.style.marginLeft = next === 0 ? '' : `-${next}px`;
+      }
+    }
+    const headers = grid.querySelectorAll<HTMLElement>('thead th');
+    const rows = grid.querySelectorAll<HTMLElement>('tbody tr');
+    if (headers.length === 0 || rows.length === 0) return;
+    const headerBottom = headers[0].getBoundingClientRect().bottom;
+    const x = Math.max(contentLeft, Math.min(contentRight - 1, pointer.x));
+    const y = Math.max(headerBottom + 1, Math.min(scrollBox.bottom - 1, pointer.y));
+    let col = Array.from(headers).findIndex((header) => {
+      const box = header.getBoundingClientRect();
+      return x >= box.left && x <= box.right;
+    });
+    if (col < 0) {
+      let nearest = Infinity;
+      headers.forEach((header, index) => {
+        const box = header.getBoundingClientRect();
+        const distance = Math.min(Math.abs(x - box.left), Math.abs(x - box.right));
+        if (distance < nearest) {
+          nearest = distance;
+          col = index;
+        }
+      });
+    }
+    let visibleRow = Array.from(rows).findIndex((row) => {
+      const box = row.getBoundingClientRect();
+      return y >= box.top && y <= box.bottom;
+    });
+    if (visibleRow < 0) {
+      let nearest = Infinity;
+      rows.forEach((row, index) => {
+        const box = row.getBoundingClientRect();
+        const distance = Math.min(Math.abs(y - box.top), Math.abs(y - box.bottom));
+        if (distance < nearest) {
+          nearest = distance;
+          visibleRow = index;
+        }
+      });
+    }
+    const current = selectionRef.current;
+    if (!current || col < 0 || visibleRow < 0) return;
+    if (current.focus.col === col && current.focus.visibleRow === visibleRow) return;
+    const range = { anchor: current.anchor, focus: { visibleRow, col } };
+    selectionRef.current = range;
+    setSelection(range);
+  };
   const keyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return;
     if (event.key === 'Backspace' || event.key === 'Delete') {
@@ -1422,9 +1528,21 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                     const point = { visibleRow, col };
                     const range = { anchor: point, focus: point };
                     selectingRef.current = true;
+                    selectPointer.current = null;
                     selectionRef.current = range;
                     setCopiedCount(null);
                     setSelection(range);
+                    if (selectionFrame.current === undefined) {
+                      const step = () => {
+                        if (!selectingRef.current) {
+                          selectionFrame.current = undefined;
+                          return;
+                        }
+                        extendSelection();
+                        selectionFrame.current = requestAnimationFrame(step);
+                      };
+                      selectionFrame.current = requestAnimationFrame(step);
+                    }
                   }}
                   onMouseEnter={() => {
                     if (!selectingRef.current) return;
@@ -1464,6 +1582,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
         onScroll={(event) => {
           if (resizeRef.current) return;
           const pan = event.currentTarget.scrollLeft;
+          if (Math.abs(pan - panRef.current) <= 0.5) return;
           panRef.current = pan;
           if (tableElementRef.current) tableElementRef.current.style.marginLeft = pan === 0 ? '' : `-${pan}px`;
         }}>

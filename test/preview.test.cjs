@@ -622,6 +622,18 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   const csvPage = grid.locator('.preview-csv-page');
   const divider = grid.locator('.preview-divider');
   const table = grid.locator('table');
+  const selectionState = () => page.evaluate(() => {
+    const cells = Array.from(document.querySelectorAll('.preview-csv-selected'));
+    const hscroll = document.querySelector('.preview-csv-hscroll');
+    const scroller = document.querySelector('.preview-csv .preview-scroll');
+    return {
+      first: cells[0]?.textContent ?? '',
+      last: cells.at(-1)?.textContent ?? '',
+      count: cells.length,
+      left: hscroll?.scrollLeft ?? 0,
+      top: scroller?.scrollTop ?? 0,
+    };
+  });
 
   await until(async () => {
     const scrollBox = await scroller.evaluate((element) => ({ clientWidth: element.clientWidth, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight }));
@@ -636,6 +648,103 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   assert.ok(Math.abs(dividerBefore.x - tableBox.x - tableBox.width - 6) <= 1);
   assert.equal(await grid.locator('thead th').last().evaluate((element) => getComputedStyle(element).borderRightWidth), '0px');
   assert.equal(await grid.locator('tbody tr').first().locator('td').last().evaluate((element) => getComputedStyle(element).borderRightWidth), '0px');
+  const verticalScrollerBox = await scroller.boundingBox();
+  const firstCell = grid.locator('tbody tr').first().locator('td').first();
+  const edgeCell = await grid.locator('tbody td.preview-csv-cell').evaluateAll((cells, box) => {
+    for (const cell of cells) {
+      const rect = cell.getBoundingClientRect();
+      const top = Math.max(rect.top, box.y + box.height - 24);
+      const bottom = Math.min(rect.bottom, box.y + box.height);
+      if (rect.x >= box.x && rect.x < box.x + box.width && bottom > top) {
+        return { x: rect.x + rect.width / 2, y: (top + bottom) / 2 };
+      }
+    }
+    return null;
+  }, verticalScrollerBox);
+  assert.ok(edgeCell);
+  await page.mouse.move(edgeCell.x, edgeCell.y);
+  await page.mouse.down();
+  await page.waitForTimeout(200);
+  assert.equal(await scroller.evaluate((element) => element.scrollTop), 0);
+  assert.equal(await grid.locator('.preview-csv-selected').count(), 1);
+  await page.mouse.up();
+
+  const firstCellBox = await firstCell.boundingBox();
+  await page.mouse.move(firstCellBox.x + firstCellBox.width / 2, firstCellBox.y + firstCellBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(firstCellBox.x + firstCellBox.width / 2, verticalScrollerBox.y + verticalScrollerBox.height - 2, { steps: 4 });
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) > 30, { interval: 16 });
+  const downBaseline = await selectionState();
+  await until(async () => {
+    const state = await selectionState();
+    return state.top > downBaseline.top + 60 && state.count > downBaseline.count;
+  }, { interval: 16 });
+  assert.notEqual((await selectionState()).last, downBaseline.last);
+  await page.mouse.up();
+  const wheelStart = await scroller.evaluate((element) => element.scrollTop);
+  await page.mouse.wheel(0, -200);
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) < wheelStart - 50);
+  await page.mouse.wheel(0, 200);
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) > wheelStart - 1);
+  await scroller.evaluate((element) => { element.scrollTop = 800; });
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) > 750);
+  const upwardCell = await grid.locator('tbody td.preview-csv-cell').evaluateAll((cells, box) => {
+    for (const cell of cells) {
+      const rect = cell.getBoundingClientRect();
+      const centerX = rect.x + rect.width / 2;
+      const centerY = rect.y + rect.height / 2;
+      if (centerX > box.x + 16 && centerX < box.x + box.width - 16 && centerY > box.y + 100 && centerY < box.y + box.height - 100) {
+        return { x: centerX, y: centerY };
+      }
+    }
+    return null;
+  }, verticalScrollerBox);
+  assert.ok(upwardCell);
+  await page.mouse.move(upwardCell.x, upwardCell.y);
+  await page.mouse.down();
+  await page.mouse.move(upwardCell.x, verticalScrollerBox.y + 2, { steps: 4 });
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) < 750, { interval: 16 });
+  const upBaseline = await selectionState();
+  await until(async () => {
+    const state = await selectionState();
+    return state.top < upBaseline.top - 40 && state.count > upBaseline.count;
+  }, { interval: 16 });
+  assert.notEqual((await selectionState()).first, upBaseline.first);
+  await page.mouse.up();
+  await scroller.evaluate((element) => { element.scrollTop = 0; });
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) === 0);
+
+  const startEdgeDrag = async () => {
+    const cellBox = await firstCell.boundingBox();
+    const point = { x: cellBox.x + cellBox.width / 2, y: verticalScrollerBox.y + verticalScrollerBox.height - 2 };
+    await page.mouse.move(cellBox.x + cellBox.width / 2, cellBox.y + cellBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(point.x, point.y, { steps: 4 });
+    await until(async () => (await scroller.evaluate((element) => element.scrollTop)) > 30);
+    return point;
+  };
+  for (const cancel of [
+    (_point) => page.evaluate(() => window.dispatchEvent(new Event('mouseup'))),
+    (_point) => page.evaluate(() => window.dispatchEvent(new Event('pointerup'))),
+    (_point) => page.evaluate(() => window.dispatchEvent(new Event('pointercancel'))),
+    (_point) => page.evaluate(() => window.dispatchEvent(new Event('blur'))),
+    (point) => page.evaluate(({ x, y }) => window.dispatchEvent(
+      new MouseEvent('mousemove', { buttons: 0, clientX: x, clientY: y }),
+    ), point),
+  ]) {
+    await scroller.evaluate((element) => { element.scrollTop = 0; });
+    await until(async () => (await scroller.evaluate((element) => element.scrollTop)) === 0);
+    const point = await startEdgeDrag();
+    await cancel(point);
+    const afterCancel = await scroller.evaluate((element) => element.scrollTop);
+    await page.waitForTimeout(150);
+    const afterWait = await scroller.evaluate((element) => element.scrollTop);
+    assert.ok(Math.abs(afterWait - afterCancel) <= 1);
+    await page.mouse.up();
+  }
+  await scroller.evaluate((element) => { element.scrollTop = 0; });
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) === 0);
+  await firstCell.click();
 
   const scrollerBefore = await scroller.evaluate((element) => ({ clientWidth: element.clientWidth, offsetWidth: element.offsetWidth }));
   const pageWidthBefore = (await csvPage.boundingBox()).width;
@@ -726,9 +835,15 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
 
   writeFileSync(written, [
     Array.from({ length: 20 }, (_, index) => `col${index}`).join(','),
-    [...Array.from({ length: 19 }, (_, index) => `value${index}`), 'a longer value for the last column'].join(','),
+    ...Array.from({ length: 30 }, (_, row) => [
+      ...Array.from({ length: 19 }, (_, index) => `value${row}-${index}`),
+      `row${row} a longer value for the last column`,
+    ].join(',')),
   ].join('\n') + '\n');
-  await until(async () => (await grid.locator('thead th').count()) === 20);
+  await until(async () => (await grid.locator('thead th').count()) === 20
+    && (await grid.locator('tbody tr').count()) === 30);
+  await scroller.evaluate((element) => { element.scrollTop = 0; });
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) === 0);
   const viewport = grid.locator('.preview-csv-viewport');
   const hscroll = grid.locator('.preview-csv-hscroll');
   await hscroll.waitFor();
@@ -740,6 +855,117 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   assert.ok(dividerBoxAfterColumns.x + dividerBoxAfterColumns.width <= scrollerBoxAfterColumns.x + outerScroll.clientWidth + 1);
   assert.ok(Math.abs(dividerBoxAfterColumns.x - viewportBox.x - viewportBox.width - 6) <= 1);
   const wideTableX = (await table.boundingBox()).x;
+  const selectCell = grid.locator('tbody tr').first().locator('td').first();
+  const selectCellBox = await selectCell.boundingBox();
+  const selectRowY = selectCellBox.y + selectCellBox.height / 2;
+  await page.mouse.move(selectCellBox.x + 6, selectRowY);
+  await page.mouse.down();
+  await page.mouse.move(viewportBox.x + viewportBox.width - 2, selectRowY, { steps: 4 });
+  await until(async () => (await hscroll.evaluate((element) => element.scrollLeft)) > 40, { interval: 16 });
+  const rightBaseline = await selectionState();
+  await until(async () => {
+    const state = await selectionState();
+    return state.left > rightBaseline.left + 40 && state.count > rightBaseline.count;
+  }, { interval: 16 });
+  assert.notEqual((await selectionState()).last, rightBaseline.last);
+  await page.mouse.up();
+  await hscroll.evaluate((element) => { element.scrollLeft = 0; });
+  await until(async () => Math.abs((await table.boundingBox()).x - wideTableX) < 2);
+  const wheelPoint = { x: scrollerBoxAfterColumns.x + 100, y: scrollerBoxAfterColumns.y + 100 };
+  await page.mouse.move(wheelPoint.x, wheelPoint.y);
+  const shiftWheel = await viewport.evaluate((element) => {
+    const handled = element.dispatchEvent(new WheelEvent('wheel', {
+      deltaX: 100, deltaY: 0, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+    return { handled, left: document.querySelector('.preview-csv-hscroll')?.scrollLeft ?? 0 };
+  });
+  assert.equal(shiftWheel.handled, false);
+  assert.ok(shiftWheel.left > 50);
+  await hscroll.evaluate((element) => { element.scrollLeft = 0; });
+  await until(async () => Math.abs((await table.boundingBox()).x - wideTableX) < 2);
+  const shiftWheelY = await viewport.evaluate((element) => {
+    const handled = element.dispatchEvent(new WheelEvent('wheel', {
+      deltaX: 0, deltaY: 100, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+    return { handled, left: document.querySelector('.preview-csv-hscroll')?.scrollLeft ?? 0 };
+  });
+  assert.equal(shiftWheelY.handled, false);
+  assert.ok(shiftWheelY.left > 50);
+  await hscroll.evaluate((element) => { element.scrollLeft = 0; });
+  await until(async () => Math.abs((await table.boundingBox()).x - wideTableX) < 2);
+  await hscroll.evaluate((element) => { element.scrollLeft = 100; });
+  await until(async () => Math.abs((await table.boundingBox()).x - (wideTableX - 100)) < 2);
+  for (let step = 0; step < 5; step += 1) {
+    const smallWheel = await viewport.evaluate((element) => element.dispatchEvent(new WheelEvent('wheel', {
+      deltaX: 0.3, deltaY: 0, bubbles: true, cancelable: true,
+    })));
+    assert.equal(smallWheel, false);
+    await page.waitForTimeout(30);
+  }
+  const smallDeltaLeft = await table.evaluate((element) => parseFloat(element.style.marginLeft));
+  assert.ok(Math.abs(smallDeltaLeft + 101.5) < 0.01);
+  await hscroll.evaluate((element) => { element.scrollLeft = 0; });
+  await until(async () => Math.abs((await table.boundingBox()).x - wideTableX) < 2);
+  const subpixelBack = await viewport.evaluate((element) => {
+    const table = document.querySelector('.preview-csv table');
+    const first = element.dispatchEvent(new WheelEvent('wheel', {
+      deltaX: 0.4, deltaY: 0, bubbles: true, cancelable: true,
+    }));
+    const offset = table.style.marginLeft;
+    const second = element.dispatchEvent(new WheelEvent('wheel', {
+      deltaX: -0.5, deltaY: 0, bubbles: true, cancelable: true,
+    }));
+    return { first, offset, second, restored: table.style.marginLeft };
+  });
+  assert.equal(subpixelBack.first, false);
+  assert.ok(Math.abs(parseFloat(subpixelBack.offset) + 0.4) < 0.01);
+  assert.equal(subpixelBack.second, false);
+  assert.equal(subpixelBack.restored, '');
+  await hscroll.evaluate((element) => { element.scrollLeft = 600; });
+  await until(async () => Math.abs((await table.boundingBox()).x - (wideTableX - 600)) < 2);
+  await viewport.evaluate((element) => element.dispatchEvent(new WheelEvent('wheel', {
+    deltaX: 0.3, deltaY: 0, bubbles: true, cancelable: true,
+  })));
+  const leftDragCell = await grid.locator('tbody tr').first().locator('td').evaluateAll((cells, box) => {
+    let best = null;
+    for (const cell of cells) {
+      const rect = cell.getBoundingClientRect();
+      const left = Math.max(rect.left, box.x + 16);
+      const right = Math.min(rect.right, box.x + box.width);
+      if (right - left > 20 && rect.y > box.y && rect.y < box.y + box.height) {
+        const candidate = { x: (left + right) / 2, y: rect.y + rect.height / 2 };
+        if (!best || candidate.x > best.x) best = candidate;
+      }
+    }
+    return best;
+  }, viewportBox);
+  assert.ok(leftDragCell);
+  await page.mouse.move(leftDragCell.x, leftDragCell.y);
+  await page.mouse.down();
+  await page.mouse.move(viewportBox.x + 2, leftDragCell.y, { steps: 4 });
+  await until(async () => (await hscroll.evaluate((element) => element.scrollLeft)) < 550, { interval: 16 });
+  const leftBaseline = await selectionState();
+  const leftMargin = await table.evaluate((element) => parseFloat(element.style.marginLeft));
+  assert.ok(Math.abs(Math.abs(leftMargin - Math.round(leftMargin)) - 0.3) < 0.01);
+  await until(async () => {
+    const state = await selectionState();
+    return state.left < leftBaseline.left - 40 && state.count > leftBaseline.count;
+  }, { interval: 16 });
+  assert.notEqual((await selectionState()).first, leftBaseline.first);
+  await page.mouse.up();
+  await hscroll.evaluate((element) => { element.scrollLeft = 0; });
+  await until(async () => Math.abs((await table.boundingBox()).x - wideTableX) < 2);
+  await scroller.evaluate((element) => { element.scrollTop = 0; });
+  await page.mouse.move(wheelPoint.x, wheelPoint.y);
+  assert.equal(await viewport.evaluate((element) => element.dispatchEvent(new WheelEvent('wheel', {
+    deltaX: -100, bubbles: true, cancelable: true,
+  }))), true);
+  await page.mouse.wheel(-200, 100);
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) > 50);
+  const downAtZero = await scroller.evaluate((element) => element.scrollTop);
+  await page.mouse.wheel(-200, -100);
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) < downAtZero - 30);
+  assert.equal(await hscroll.evaluate((element) => element.scrollLeft), 0);
   await hscroll.evaluate((element) => { element.scrollLeft = 80; });
   await until(async () => (await table.boundingBox()).x < wideTableX - 60);
   const pannedOuter = await scroller.evaluate((element) => ({ clientWidth: element.clientWidth, scrollWidth: element.scrollWidth }));
@@ -752,6 +978,19 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
     return max;
   });
   await until(async () => Math.abs((await table.boundingBox()).x - (wideTableX - maxPan)) < 2);
+  await scroller.evaluate((element) => { element.scrollTop = 0; });
+  await page.mouse.move(wheelPoint.x, wheelPoint.y);
+  assert.equal(await viewport.evaluate((element) => element.dispatchEvent(new WheelEvent('wheel', {
+    deltaX: 100, bubbles: true, cancelable: true,
+  }))), true);
+  await page.mouse.wheel(200, 100);
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) > 50);
+  const downAtMax = await scroller.evaluate((element) => element.scrollTop);
+  await page.mouse.wheel(200, -100);
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) < downAtMax - 30);
+  assert.equal(await hscroll.evaluate((element) => element.scrollLeft), maxPan);
+  await scroller.evaluate((element) => { element.scrollTop = 0; });
+  await until(async () => (await scroller.evaluate((element) => element.scrollTop)) === 0);
   const lastHeader = grid.locator('thead th').last();
   const previousHeader = grid.locator('thead th').nth(18);
   const lastResizer = grid.getByRole('separator', { name: '调整列 col19 宽度' });
@@ -764,7 +1003,7 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   const handleOffset = startX - (lastHeaderBox.x + lastHeaderBox.width);
   const targetX = startX - 30;
   await page.mouse.move(startX, startY);
-  await until(async () => (await grid.locator('.preview-csv-resize-guide').count()) === 2);
+  await until(async () => (await grid.locator('.preview-csv-resize-guide').count()) === 31);
   const lastGuide = await lastHeader.evaluate((element) => {
     const style = getComputedStyle(element, '::after');
     return { width: style.width, right: style.right };
