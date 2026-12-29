@@ -632,6 +632,59 @@ test('a CSV page copies a cell, inserts rows and drags rows and columns back to 
   assert.deepEqual(errors, []);
 }));
 
+test('a CSV page filters with text, integer comparisons and empty conditions joined by &&', { timeout: 180000 }, () => withWindow('wangcai-preview-csv-expressions', lists, async ({ home, page, errors }) => {
+  const written = join(home, 'expressions.csv');
+  writeFileSync(written, 'name,score,note\nAlice,5,ok\nBob,10,\nCara,20,""\nDan,abc,a||b\nEve,100,ok\nFrank,,a&&b\n');
+  await openPreview(page);
+  await send(page, { type: 'file', machine, path: written });
+  const grid = panel(page).locator('.preview-csv');
+  await grid.locator('table').waitFor();
+  const bodyRows = () => grid.locator('tbody tr').count();
+  const filterColumn = async (name, value, expected) => {
+    const group = grid.getByRole('group', { name });
+    if (await group.count() === 0) await grid.getByRole('button', { name: `过滤列 ${name}` }).click();
+    const input = grid.getByRole('textbox', { name: `过滤 ${name}` });
+    await input.fill(value);
+    await until(async () => (await bodyRows()) === expected);
+  };
+  await grid.getByRole('button', { name: '过滤列 score' }).click();
+  const scoreField = grid.getByRole('group', { name: 'score' });
+  assert.ok((await scoreField.innerText()).includes('&& 且，|| 或'));
+  await filterColumn('score', '>=10 && <100', 2);
+  assert.deepEqual(await grid.locator('tbody tr').evaluateAll((rows) => rows.map((row) => row.querySelector('.preview-csv-cell-text')?.textContent ?? '')), ['Bob', 'Cara']);
+  await filterColumn('score', '>10', 2);
+  await filterColumn('score', '>10 ||', 2);
+  await filterColumn('score', '|| =10', 1);
+  await filterColumn('score', '=10', 1);
+  await filterColumn('score', '<=10', 2);
+  await filterColumn('score', '!=10', 3);
+  await filterColumn('score', '=""', 1);
+  await filterColumn('score', '!=""', 5);
+  await filterColumn('score', '>50 || =""', 2);
+  await filterColumn('score', '>10 && <50 || =10', 2);
+  await grid.getByRole('button', { name: '清除' }).click();
+  await until(async () => (await bodyRows()) === 6);
+  await filterColumn('note', '=""', 2);
+  await filterColumn('note', '!=""', 4);
+  await filterColumn('note', '="a||b"', 1);
+  await filterColumn('note', '="a&&b"', 1);
+  await filterColumn('note', '', 6);
+  const noteField = grid.getByRole('group', { name: 'note' });
+  await noteField.getByRole('option', { name: 'ok', exact: true }).click();
+  await until(async () => (await bodyRows()) === 2);
+  await filterColumn('note', 'not o', 0);
+  await grid.getByRole('button', { name: '清除' }).click();
+  await until(async () => (await bodyRows()) === 6);
+  await filterColumn('name', '="bob"', 1);
+  await filterColumn('name', '!="Bob"', 5);
+  await filterColumn('name', 'not a', 2);
+  await filterColumn('name', '="Bob" || not a', 2);
+  await filterColumn('name', 'A && R', 2);
+  await grid.getByRole('textbox', { name: '过滤 name' }).press('Enter');
+  await until(async () => (await grid.getByRole('textbox', { name: '过滤 name' }).count()) === 0);
+  assert.deepEqual(errors, []);
+}));
+
 test('a CSV page has a width divider left of the scrollbar, and column borders resize columns', { timeout: 180000 }, () => withWindow('wangcai-preview-csv-width', lists, async ({ home, page, errors }) => {
   const written = join(home, 'wide.csv');
   writeFileSync(written, ['name,role', ...Array.from({ length: 80 }, (_, index) => `Name${index},role${index}`)].join('\n') + '\n');

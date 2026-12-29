@@ -341,12 +341,57 @@ const remapColumnFilters = (filters: ColumnFiltersState, moved: (col: number) =>
 const tsvField = (value: string) => /[\t\r\n"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 const emptyCsvFilter = (): CsvFilterValue => ({ text: '', values: [] });
 const isCsvFilterActive = (filter: CsvFilterValue) => Boolean(filter.text.trim() || filter.values.length);
+const splitCsvFilter = (text: string, separator: string) => {
+  const parts: string[] = [];
+  let start = 0;
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted || !text.startsWith(separator, index)) continue;
+    parts.push(text.slice(start, index));
+    index += separator.length - 1;
+    start = index + 1;
+  }
+  parts.push(text.slice(start));
+  return parts;
+};
 const matchesCsvFilter = (value: unknown, filterValue: unknown) => {
   const filter = filterValue as CsvFilterValue | undefined;
   if (!filter) return true;
-  const cell = String(value ?? '').toLowerCase();
-  const text = filter.text.trim().toLowerCase();
-  if (text && !cell.includes(text)) return false;
+  const raw = String(value ?? '');
+  const cell = raw.toLowerCase();
+  const groups = splitCsvFilter(filter.text, '||')
+    .map((group) => splitCsvFilter(group, '&&').map((part) => part.trim()).filter(Boolean))
+    .filter((group) => group.length > 0);
+  const matchesExpression = groups.length === 0 || groups.some((group) =>
+    group.every((condition) => {
+      const exact = /^(!?=)\s*"(.*)"$/.exec(condition);
+      if (exact) {
+        const equal = raw.toLowerCase() === exact[2].toLowerCase();
+        return exact[1] === '=' ? equal : !equal;
+      }
+      const negated = /^not\s+(.+)$/i.exec(condition);
+      if (negated) return !cell.includes(negated[1].toLowerCase());
+      const comparison = /^(>=|<=|!=|>|<|=)\s*([+-]?\d+)$/.exec(condition);
+      if (comparison) {
+        const cellText = raw.trim();
+        if (!/^[+-]?\d+$/.test(cellText)) return false;
+        const cellNumber = BigInt(cellText);
+        const target = BigInt(comparison[2]);
+        const op = comparison[1];
+        return op === '=' ? cellNumber === target
+          : op === '!=' ? cellNumber !== target
+          : op === '>' ? cellNumber > target
+          : op === '>=' ? cellNumber >= target
+          : op === '<' ? cellNumber < target
+          : cellNumber <= target;
+      }
+      return cell.includes(condition.toLowerCase());
+    }));
+  if (!matchesExpression) return false;
   return filter.values.length === 0 || filter.values.some((picked) => picked.toLowerCase() === cell);
 };
 
@@ -439,6 +484,7 @@ function CsvFilterField({ label, value, options, onChange, onDone }: {
         event.preventDefault();
         onDone();
       }} />
+    <span className="preview-csv-filter-hint" aria-hidden="true">包含、=&quot;exact&quot;、not xxx、&gt;10；&amp;&amp; 且，|| 或</span>
     {candidates.length > 0 && <div className="preview-csv-filter-options" role="listbox" aria-label={`${label} 候选项`} aria-multiselectable="true">
       {candidates.map((option) => {
         const selected = chosen.has(option);
