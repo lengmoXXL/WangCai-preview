@@ -94,8 +94,8 @@
 .preview-csv-empty-action { height: 24px; padding: 0 10px; font: inherit; font-size: 12px; color: var(--wc-foreground); background: var(--wc-overlay); border: 1px solid var(--wc-border); border-radius: 4px; cursor: pointer; }
 .preview-csv-empty-action:hover:not(:disabled) { border-color: var(--wc-accent); }
 .preview-csv-empty-action:disabled { opacity: 0.35; cursor: default; }
-.preview-csv table { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; }
-.preview-csv th, .preview-csv td { max-width: 360px; padding: 4px 8px; border-right: 1px solid var(--wc-border); border-bottom: 1px solid var(--wc-border); text-align: left; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preview-csv table { border-collapse: separate; border-spacing: 0; width: max-content; }
+.preview-csv th, .preview-csv td { min-width: calc(1ch + 17px); padding: 4px 8px; border-right: 1px solid var(--wc-border); border-bottom: 1px solid var(--wc-border); text-align: left; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }
 .preview-csv th.preview-csv-col-last, .preview-csv td.preview-csv-col-last { border-right: 0; }
 .preview-csv thead th { position: sticky; top: 16px; z-index: 3; background: var(--wc-background); }
 .preview-csv thead th:first-child::before { content: ''; position: absolute; top: 0; bottom: 0; left: -16px; width: 16px; background: var(--wc-background); }

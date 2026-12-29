@@ -332,7 +332,6 @@ type CsvDrop = { axis: 'row'; fileRow: number; side: 'before' | 'after' } | { ax
 type CsvMenu = { kind: 'row'; fileRow: number; x: number; y: number } | { kind: 'column'; col: number; x: number; y: number } | { kind: 'corner'; x: number; y: number };
 type CsvCell = { visibleRow: number; col: number };
 type CsvSelection = { anchor: CsvCell; focus: CsvCell };
-const minCsvColumnWidth = 72;
 const csvColumn = createColumnHelper<typeof csvFeatures, CsvRow>();
 const remapColumnFilters = (filters: ColumnFiltersState, moved: (col: number) => number | null): ColumnFiltersState =>
   filters.flatMap((filter) => {
@@ -544,7 +543,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   const selectingRef = useRef(false);
   const selectPointer = useRef<{ x: number; y: number } | null>(null);
   const selectionFrame = useRef<number | undefined>(undefined);
-  const resizeRef = useRef<{ col: number; startX: number; width: number; widths: Record<number, number> } | null>(null);
+  const resizeRef = useRef<{ col: number; startX: number; width: number; widths: Record<number, number>; minWidth: number; maxWidth: number } | null>(null);
   const [hoverResizeCol, setHoverResizeCol] = useState<number | null>(null);
   const [resizingCol, setResizingCol] = useState<number | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -553,6 +552,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   const panRef = useRef(0);
   const [horizontalRange, setHorizontalRange] = useState(0);
   const [tableWidth, setTableWidth] = useState(0);
+  const [maxColumnWidth, setMaxColumnWidth] = useState(0);
   const undoStack = useRef<Array<{ doc: CsvDocument; filters: ColumnFiltersState; widths?: Record<number, number> }>>([]);
   const [copiedCount, setCopiedCount] = useState<number | null>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -755,10 +755,12 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
       return;
     }
     const update = () => {
+      const visibleWidth = viewport.clientWidth - 16;
+      setMaxColumnWidth(Math.floor(visibleWidth / 2));
       if (resizeRef.current) {
         const width = tableElement.getBoundingClientRect().width;
         setTableWidth(width);
-        setHorizontalRange(Math.max(0, width - (viewport.clientWidth - 16)));
+        setHorizontalRange(Math.max(0, width - visibleWidth));
         return;
       }
       syncHorizontal();
@@ -1039,7 +1041,9 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     const tableElement = tableElementRef.current;
     if (!viewport || !tableElement) return;
     const width = tableElement.getBoundingClientRect().width;
-    const range = Math.max(0, width - (viewport.clientWidth - 16));
+    const visibleWidth = viewport.clientWidth - 16;
+    const range = Math.max(0, width - visibleWidth);
+    setMaxColumnWidth(Math.floor(visibleWidth / 2));
     setTableWidth(width);
     setHorizontalRange(range);
     const pan = Math.min(panRef.current, range);
@@ -1051,11 +1055,16 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     if (event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
+    const headers = Array.from(gridRef.current?.querySelectorAll<HTMLElement>('thead th') ?? []);
+    const header = headers[col];
+    if (!header) return;
+    const width = header.getBoundingClientRect().width;
     const widths: Record<number, number> = {};
-    gridRef.current?.querySelectorAll<HTMLElement>('thead th').forEach((th, index) => {
-      widths[index] = columnWidths[index] ?? th.getBoundingClientRect().width;
+    headers.forEach((cell, index) => {
+      widths[index] = cell.getBoundingClientRect().width;
     });
-    resizeRef.current = { col, startX: event.clientX, width: widths[col], widths };
+    const minWidth = parseFloat(getComputedStyle(header).minWidth);
+    resizeRef.current = { col, startX: event.clientX, width, widths, minWidth, maxWidth: maxColumnWidth || Number.POSITIVE_INFINITY };
     event.currentTarget.setPointerCapture(event.pointerId);
     setResizingCol(col);
     setOpenFilter(null);
@@ -1065,8 +1074,16 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     const resize = resizeRef.current;
     if (!resize || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
     event.preventDefault();
-    const width = Math.max(minCsvColumnWidth, Math.round(resize.width + event.clientX - resize.startX));
+    const width = Math.max(resize.minWidth, Math.min(resize.maxWidth, Math.round(resize.width + event.clientX - resize.startX)));
     setColumnWidths({ ...resize.widths, [resize.col]: width });
+  };
+  const resetColumnWidth = (col: number) => {
+    setColumnWidths((widths) => {
+      if (!(col in widths)) return widths;
+      const next = { ...widths };
+      delete next[col];
+      return next;
+    });
   };
   const endResize = (event: ReactPointerEvent<HTMLSpanElement>) => {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
@@ -1345,6 +1362,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   });
   const filtering = Boolean(search.trim()) || columnFilters.some((filter) => isCsvFilterActive(filter.value as CsvFilterValue));
   const guideCol = resizingCol ?? hoverResizeCol;
+  const widthLimit = maxColumnWidth > 0 ? maxColumnWidth : Number.POSITIVE_INFINITY;
   const selectionBounds = selection ? {
     visibleRowStart: Math.min(selection.anchor.visibleRow, selection.focus.visibleRow),
     visibleRowEnd: Math.max(selection.anchor.visibleRow, selection.focus.visibleRow),
@@ -1422,14 +1440,16 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
       </div> : <>
       <div className="preview-csv-viewport" ref={viewportRef}>
       <div className="preview-csv-top-gutter" aria-hidden="true" />
-      <table ref={tableElementRef} style={Object.keys(columnWidths).length > 0 ? { minWidth: 0 } : undefined}>
+      <table ref={tableElementRef}>
         <thead>
           {table.getHeaderGroups().map((group) => <tr key={group.id}>
             {group.headers.map((header) => {
               const col = Number(header.column.id.slice(4));
               const name = String(header.column.columnDef.header ?? `列 ${col + 1}`);
               const width = columnWidths[col];
-              const widthStyle = { minWidth: minCsvColumnWidth, ...(width === undefined ? {} : { width, maxWidth: width }) };
+              const widthStyle = width === undefined
+                ? (Number.isFinite(widthLimit) ? { maxWidth: widthLimit } : undefined)
+                : { width: Math.min(width, widthLimit), maxWidth: Math.min(width, widthLimit) };
               const dragging = drag?.axis === 'column' && drag.col === col;
               const colDropSide = drop?.axis === 'column' && drop.col === col ? drop.side : undefined;
               const editingHeader = firstRowHeader && editing?.fileRow === 0 && editing.col === col;
@@ -1474,7 +1494,8 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                 <span className="preview-csv-col-resizer" role="separator" aria-label={`调整列 ${name} 宽度`} aria-orientation="vertical"
                   onPointerEnter={() => setHoverResizeCol(col)} onPointerLeave={() => setHoverResizeCol(null)}
                   onPointerDown={(event) => startResize(event, col)} onPointerMove={moveResize}
-                  onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={endResize} />
+                  onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={endResize}
+                  onDoubleClick={() => resetColumnWidth(col)} />
               </th>;
             })}
           </tr>)}
@@ -1495,7 +1516,9 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                 const col = Number(cell.column.id.slice(4));
                 const value = String(cell.getValue() ?? '');
                 const width = columnWidths[col];
-                const widthStyle = { minWidth: minCsvColumnWidth, ...(width === undefined ? {} : { width, maxWidth: width }) };
+                const widthStyle = width === undefined
+                  ? (Number.isFinite(widthLimit) ? { maxWidth: widthLimit } : undefined)
+                  : { width: Math.min(width, widthLimit), maxWidth: Math.min(width, widthLimit) };
                 const isEditing = editing?.fileRow === fileRow && editing.col === col;
                 const selected = selectionBounds !== null
                   && visibleRow >= selectionBounds.visibleRowStart && visibleRow <= selectionBounds.visibleRowEnd
@@ -1570,7 +1593,8 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                   <span className="preview-csv-col-resizer" aria-hidden="true"
                     onPointerEnter={() => setHoverResizeCol(col)} onPointerLeave={() => setHoverResizeCol(null)}
                     onPointerDown={(event) => startResize(event, col)} onPointerMove={moveResize}
-                    onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={endResize} />
+                    onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={endResize}
+                    onDoubleClick={() => resetColumnWidth(col)} />
                 </td>;
               })}
             </tr>;

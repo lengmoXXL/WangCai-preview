@@ -25,6 +25,8 @@ const send = (page, file) => page.evaluate((value) => window.wangcai.call('publi
 
 const panel = (page) => page.locator('.sidebar-panel[data-plugin=preview]');
 
+const columnMinWidth = (cell) => cell.evaluate((element) => parseFloat(getComputedStyle(element).minWidth));
+
 // Opening the tab is Core's to do, since Core draws it.
 const showView = (page) => page.evaluate(() => window.wangcai.call('publish', 'core:show-view', { plugin: 'preview' }, 'window'));
 
@@ -262,17 +264,34 @@ test('a CSV page filters rows and deletes rows and columns back to the file', { 
   await until(async () => readFileSync(written, 'utf8') === '\n');
   await until(async () => (await grid.locator('.preview-csv-col-name').allTextContents()).join(',') === '列 1' && (await bodyRows()) === 0);
   const singleHeader = grid.locator('thead th').first();
+  assert.ok((await singleHeader.boundingBox()).width < 72);
   const singleResizer = grid.getByRole('separator', { name: '调整列 列 1 宽度' });
+  const singleMinWidth = await columnMinWidth(singleHeader);
   const singleBox = await singleResizer.boundingBox();
   await page.mouse.move(singleBox.x + singleBox.width / 2, singleBox.y + singleBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(singleBox.x - 500, singleBox.y + singleBox.height / 2, { steps: 5 });
   await page.mouse.up();
-  await until(async () => Math.abs((await singleHeader.boundingBox()).width - 72) < 1);
+  await until(async () => Math.abs((await singleHeader.boundingBox()).width - singleMinWidth) < 1);
   await grid.getByRole('button', { name: '新增行', exact: true }).click();
   await until(async () => readFileSync(written, 'utf8') === '\n\n');
   await until(async () => (await bodyRows()) === 1);
-  assert.ok(Math.abs((await grid.locator('thead th').first().boundingBox()).width - 72) < 1);
+  assert.ok(Math.abs((await grid.locator('thead th').first().boundingBox()).width - singleMinWidth) < 1);
+  const singleMaxWidth = await grid.locator('.preview-csv-viewport').evaluate((element) => Math.floor((element.clientWidth - 16) / 2));
+  assert.ok(singleMaxWidth > singleMinWidth * 2);
+  const singleHeaderBox = await singleHeader.boundingBox();
+  const maxBox = await singleResizer.boundingBox();
+  await page.mouse.move(maxBox.x + maxBox.width / 2, maxBox.y + maxBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(singleHeaderBox.x + singleMaxWidth, maxBox.y + maxBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await until(async () => Math.abs((await singleHeader.boundingBox()).width - singleMaxWidth) < 2);
+  const backBox = await singleResizer.boundingBox();
+  await page.mouse.move(backBox.x + backBox.width / 2, backBox.y + backBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(singleHeaderBox.x, backBox.y + backBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await until(async () => Math.abs((await singleHeader.boundingBox()).width - singleMinWidth) < 1);
 
   const pasteTwoColumns = () => page.evaluate(() => {
     const data = new DataTransfer();
@@ -493,21 +512,23 @@ test('a CSV page copies a cell, inserts rows and drags rows and columns back to 
   await until(async () => (await fullNameHeader.boundingBox()).width < beforeResize - 40);
   assert.ok(Math.abs((await roleColumnHeader.boundingBox()).width - roleWidthBeforeFullNameResize) < 2);
   const resizedWidth = (await fullNameHeader.boundingBox()).width;
+  await grid.locator('.preview-csv-col-name').filter({ hasText: /^full name$/ }).dblclick();
+  const resizedHeaderEditor = grid.locator('input.preview-csv-editor-head');
+  await resizedHeaderEditor.waitFor();
+  assert.ok(Math.abs((await fullNameHeader.boundingBox()).width - resizedWidth) < 1);
+  await resizedHeaderEditor.press('Escape');
+  const fullNameMinWidth = await columnMinWidth(fullNameHeader);
   const resizedBox = await resizer.boundingBox();
   await page.mouse.move(resizedBox.x + resizedBox.width / 2, resizedBox.y + resizedBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(resizedBox.x - 400, resizedBox.y + resizedBox.height / 2, { steps: 5 });
   await page.mouse.up();
-  await until(async () => {
-    const width = (await fullNameHeader.boundingBox()).width;
-    return width >= 71 && width < resizedWidth - 60;
-  });
+  await until(async () => Math.abs((await fullNameHeader.boundingBox()).width - fullNameMinWidth) < 1);
   const minimumWidth = (await fullNameHeader.boundingBox()).width;
-  await grid.locator('.preview-csv-col-name').filter({ hasText: /^full name$/ }).dblclick();
-  const resizedHeaderEditor = grid.locator('input.preview-csv-editor-head');
-  await resizedHeaderEditor.waitFor();
-  assert.ok(Math.abs((await fullNameHeader.boundingBox()).width - minimumWidth) < 1);
-  await resizedHeaderEditor.press('Escape');
+  assert.ok(Math.abs(minimumWidth - fullNameMinWidth) < 1.5);
+  await resizer.dblclick();
+  await until(async () => Math.abs((await fullNameHeader.boundingBox()).width - beforeResize) < 1);
+  assert.ok(Math.abs((await roleColumnHeader.boundingBox()).width - roleWidthBeforeFullNameResize) < 2);
 
   await filterButton.click();
   await grid.getByRole('button', { name: '清除' }).click();
@@ -645,7 +666,7 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   });
   const dividerBefore = await divider.boundingBox();
   const tableBox = await table.boundingBox();
-  assert.ok(Math.abs(dividerBefore.x - tableBox.x - tableBox.width - 6) <= 1);
+  assert.ok(dividerBefore.x - tableBox.x - tableBox.width >= 5);
   assert.equal(await grid.locator('thead th').last().evaluate((element) => getComputedStyle(element).borderRightWidth), '0px');
   assert.equal(await grid.locator('tbody tr').first().locator('td').last().evaluate((element) => getComputedStyle(element).borderRightWidth), '0px');
   const verticalScrollerBox = await scroller.boundingBox();
@@ -759,7 +780,7 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   const scrollBox = await scroller.boundingBox();
   assert.ok(dividerAfter.x + dividerAfter.width <= scrollBox.x + scrollerAfter.clientWidth - 100);
   const narrowedTable = await table.boundingBox();
-  assert.ok(Math.abs(dividerAfter.x - narrowedTable.x - narrowedTable.width - 6) <= 1);
+  assert.ok(dividerAfter.x - narrowedTable.x - narrowedTable.width >= 5);
   const widthShare = () => page.evaluate(() => {
     const page = document.querySelector('.preview-csv-page');
     const scroller = document.querySelector('.preview-csv .preview-scroll');
@@ -824,7 +845,9 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   await page.mouse.down();
   await page.mouse.move(widenedResizerBox.x + widenedResizerBox.width / 2 + 200, widenedResizerBox.y + widenedResizerBox.height / 2, { steps: 5 });
   await page.mouse.up();
-  await until(async () => (await firstHeader.boundingBox()).width > shrunkWidth + 150);
+  const halfPageWidth = await grid.locator('.preview-csv-viewport').evaluate((element) => Math.floor((element.clientWidth - 16) / 2));
+  await until(async () => Math.abs((await firstHeader.boundingBox()).width - halfPageWidth) < 2);
+  assert.ok(shrunkWidth < halfPageWidth - 20);
   assert.ok(Math.abs((await secondHeader.boundingBox()).width - secondWidth) < 2);
 
   await scroller.evaluate((element) => { element.scrollTop = 300; });
@@ -995,6 +1018,8 @@ test('a CSV page has a width divider left of the scrollbar, and column borders r
   const previousHeader = grid.locator('thead th').nth(18);
   const lastResizer = grid.getByRole('separator', { name: '调整列 col19 宽度' });
   const lastWidthBefore = (await lastHeader.boundingBox()).width;
+  const maxColumnWidth = await viewport.evaluate((element) => Math.floor((element.clientWidth - 16) / 2));
+  assert.ok(Math.abs(lastWidthBefore - maxColumnWidth) < 2);
   const previousWidthBefore = (await previousHeader.boundingBox()).width;
   const lastHeaderBox = await lastHeader.boundingBox();
   const lastResizerBox = await lastResizer.boundingBox();
