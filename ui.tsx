@@ -1,5 +1,5 @@
+import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { columnFilteringFeature, createColumnHelper, createFilteredRowModel, tableFeatures, useTable, type ColumnDef, type ColumnFiltersState } from '@tanstack/react-table';
@@ -442,6 +442,72 @@ function CsvFilterField({ label, value, options, onChange, onDone }: {
   </div>;
 }
 
+// The width a page takes is kept as the share of the tab it filled, so a tab that is widened or narrowed later keeps the
+// line the reader chose. The tab scrolls, so the divider below stays left of its scrollbar whatever page width is set.
+const widthKey = 'preview-page-width';
+const minPageWidth = 200;
+
+function ResizablePage({ pageClassName, pageTag = 'div', onScroll, children }: {
+  pageClassName: string;
+  pageTag?: 'article' | 'div';
+  onScroll?: () => void;
+  children: ReactNode;
+}) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const page = useRef<HTMLElement>(null);
+  const divider = useRef<HTMLDivElement>(null);
+  const dragged = useRef({ at: 0, width: 0 });
+
+  const room = () => Math.max(0, scroller.current!.clientWidth - divider.current!.offsetWidth);
+  const paint = (width: number) => {
+    const painted = Math.min(room(), Math.max(minPageWidth, Math.round(width)));
+    page.current!.style.width = `${painted}px`;
+    divider.current!.setAttribute('aria-valuemin', String(minPageWidth));
+    divider.current!.setAttribute('aria-valuemax', String(room()));
+    divider.current!.setAttribute('aria-valuenow', String(painted));
+  };
+  const resize = (width: number) => {
+    paint(width);
+    localStorage.setItem(widthKey, String(page.current!.offsetWidth / room()));
+  };
+
+  useLayoutEffect(() => {
+    const paintKept = () => {
+      const kept = Number(localStorage.getItem(widthKey));
+      paint((kept > 0 && kept <= 1 ? kept : 1) * room());
+    };
+    paintKept();
+    const observer = new ResizeObserver(paintKept);
+    observer.observe(scroller.current!);
+    return () => observer.disconnect();
+  }, []);
+
+  return <div className="preview-scroll" ref={scroller} onScroll={onScroll}>
+    <div className="preview-page-row">
+      {createElement(pageTag, { className: pageClassName, ref: page }, children)}
+      <div className="preview-divider" ref={divider} role="separator" aria-label="调整页面宽度" aria-orientation="vertical" tabIndex={0}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          dragged.current = { at: event.clientX, width: page.current!.offsetWidth };
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={(event) => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId))
+            resize(dragged.current.width + event.clientX - dragged.current.at);
+        }}
+        onPointerUp={(event) => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+          event.preventDefault();
+          resize(page.current!.offsetWidth + (event.key === 'ArrowRight' ? 20 : -20));
+        }} />
+    </div>
+  </div>;
+}
+
 // A CSV page shows the parsed table; filtering changes only the view, while edits to cells or rows and columns
 // write the table back to the file. Clicking or dragging selects cells.
 function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
@@ -465,6 +531,14 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   const selectionRef = useRef<CsvSelection | null>(null);
   const selectingRef = useRef(false);
   const resizeRef = useRef<{ col: number; startX: number; width: number; widths: Record<number, number> } | null>(null);
+  const [hoverResizeCol, setHoverResizeCol] = useState<number | null>(null);
+  const [resizingCol, setResizingCol] = useState<number | null>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const tableElementRef = useRef<HTMLTableElement>(null);
+  const hscrollRef = useRef<HTMLDivElement>(null);
+  const panRef = useRef(0);
+  const [horizontalRange, setHorizontalRange] = useState(0);
+  const [tableWidth, setTableWidth] = useState(0);
   const undoStack = useRef<Array<{ doc: CsvDocument; filters: ColumnFiltersState; widths?: Record<number, number> }>>([]);
   const [copiedCount, setCopiedCount] = useState<number | null>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -482,8 +556,8 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   };
   const focusGridAfterOverlay = () => {
     const active = document.activeElement;
-    const inEditor = active instanceof Element && active.closest('.preview-csv-editor') !== null;
-    if (active === null || active === document.body || (gridRef.current?.contains(active) && !inEditor)) {
+    const keepsFocus = active instanceof Element && active.closest('.preview-csv-editor, .preview-divider') !== null;
+    if (active === null || active === document.body || (gridRef.current?.contains(active) && !keepsFocus)) {
       gridRef.current?.focus({ preventScroll: true });
     }
   };
@@ -508,6 +582,8 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     setMenu(null);
     setOpenFilter(null);
     resizeRef.current = null;
+    setHoverResizeCol(null);
+    setResizingCol(null);
     const nextColumns = next.rows.reduce((width, row) => Math.max(width, row.length), 0);
     setColumnFilters((filters) => filters.filter((filter) => Number(filter.id.slice(4)) < nextColumns));
     setColumnWidths((widths) => Object.fromEntries(Object.entries(widths).filter(([col]) => Number(col) < nextColumns)));
@@ -626,6 +702,49 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   });
   const tableRef = useRef(table);
   tableRef.current = table;
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    const tableElement = tableElementRef.current;
+    if (!viewport || !tableElement) {
+      panRef.current = 0;
+      setHorizontalRange(0);
+      setTableWidth(0);
+      return;
+    }
+    const update = () => {
+      if (resizeRef.current) {
+        const width = tableElement.getBoundingClientRect().width;
+        setTableWidth(width);
+        setHorizontalRange(Math.max(0, width - (viewport.clientWidth - 16)));
+        return;
+      }
+      syncHorizontal();
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(viewport);
+    observer.observe(tableElement);
+    return () => observer.disconnect();
+  }, [columnsCount, doc.rows.length]);
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || horizontalRange <= 0) return;
+    const wheel = (event: WheelEvent) => {
+      const delta = event.shiftKey ? event.deltaY : event.deltaX;
+      if (delta === 0 || (!event.shiftKey && Math.abs(event.deltaX) <= Math.abs(event.deltaY))) return;
+      event.preventDefault();
+      const hscroll = hscrollRef.current;
+      if (!hscroll) return;
+      const max = Math.max(0, hscroll.scrollWidth - hscroll.clientWidth);
+      const pan = Math.max(0, Math.min(max, hscroll.scrollLeft + delta));
+      hscroll.scrollLeft = pan;
+      panRef.current = pan;
+      if (tableElementRef.current) tableElementRef.current.style.marginLeft = pan === 0 ? '' : `-${pan}px`;
+    };
+    viewport.addEventListener('wheel', wheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', wheel);
+  }, [horizontalRange]);
 
   const save = async (
     next: CsvDocument,
@@ -871,6 +990,19 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     }
     insertColumn(columnsCount - 1, 1);
   };
+  const syncHorizontal = () => {
+    const viewport = viewportRef.current;
+    const tableElement = tableElementRef.current;
+    if (!viewport || !tableElement) return;
+    const width = tableElement.getBoundingClientRect().width;
+    const range = Math.max(0, width - (viewport.clientWidth - 16));
+    setTableWidth(width);
+    setHorizontalRange(range);
+    const pan = Math.min(panRef.current, range);
+    panRef.current = pan;
+    tableElement.style.marginLeft = pan === 0 ? '' : `-${pan}px`;
+    if (hscrollRef.current && Math.abs(hscrollRef.current.scrollLeft - pan) > 0.5) hscrollRef.current.scrollLeft = pan;
+  };
   const startResize = (event: ReactPointerEvent<HTMLSpanElement>, col: number) => {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -881,6 +1013,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     });
     resizeRef.current = { col, startX: event.clientX, width: widths[col], widths };
     event.currentTarget.setPointerCapture(event.pointerId);
+    setResizingCol(col);
     setOpenFilter(null);
     setMenu(null);
   };
@@ -894,6 +1027,8 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   const endResize = (event: ReactPointerEvent<HTMLSpanElement>) => {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
     resizeRef.current = null;
+    setResizingCol(null);
+    syncHorizontal();
   };
   const startDrag = (event: ReactDragEvent<Element>, next: CsvDrag) => {
     event.dataTransfer.effectAllowed = 'move';
@@ -1091,6 +1226,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     };
   });
   const filtering = Boolean(search.trim()) || columnFilters.some((filter) => isCsvFilterActive(filter.value as CsvFilterValue));
+  const guideCol = resizingCol ?? hoverResizeCol;
   const selectionBounds = selection ? {
     visibleRowStart: Math.min(selection.anchor.visibleRow, selection.focus.visibleRow),
     visibleRowEnd: Math.max(selection.anchor.visibleRow, selection.focus.visibleRow),
@@ -1146,33 +1282,29 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     </>}
   </div>;
 
-  if (doc.rows.length === 0) return <div className="preview-csv" ref={gridRef} tabIndex={-1} onKeyDown={keyDown}>
-    {status}
-    <div className="preview-csv-empty">
-      <span className="preview-csv-grip preview-csv-grip-row preview-csv-grip-empty" role="button" aria-label="新增行或列"
-        title="右键新增行或列"
-        onMouseDown={(event) => event.stopPropagation()}
-        onContextMenu={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          openMenu({ kind: 'corner' }, event.clientX, event.clientY);
-        }}>
-        <i /><i /><i />
-      </span>
-      <span>空 CSV</span>
-      <span className="preview-csv-empty-actions">
-        <button className="preview-csv-empty-action" type="button" disabled={saving} onClick={addRow}>新增行</button>
-        <button className="preview-csv-empty-action" type="button" disabled={saving} onClick={addColumn}>新增列</button>
-      </span>
-    </div>
-    {menuView}
-  </div>;
-
   return <div className="preview-csv" ref={gridRef} tabIndex={-1} onKeyDown={keyDown}>
     {status}
-    <div className="preview-csv-scroll" onScroll={() => { focusGridAfterOverlay(); setMenu(null); setOpenFilter(null); }}>
+    <ResizablePage pageClassName="preview-csv-page" onScroll={() => { focusGridAfterOverlay(); setMenu(null); setOpenFilter(null); }}>
+      {doc.rows.length === 0 ? <div className="preview-csv-empty">
+        <span className="preview-csv-grip preview-csv-grip-row preview-csv-grip-empty" role="button" aria-label="新增行或列"
+          title="右键新增行或列"
+          onMouseDown={(event) => event.stopPropagation()}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            openMenu({ kind: 'corner' }, event.clientX, event.clientY);
+          }}>
+          <i /><i /><i />
+        </span>
+        <span>空 CSV</span>
+        <span className="preview-csv-empty-actions">
+          <button className="preview-csv-empty-action" type="button" disabled={saving} onClick={addRow}>新增行</button>
+          <button className="preview-csv-empty-action" type="button" disabled={saving} onClick={addColumn}>新增列</button>
+        </span>
+      </div> : <>
+      <div className="preview-csv-viewport" ref={viewportRef}>
       <div className="preview-csv-top-gutter" aria-hidden="true" />
-      <table style={Object.keys(columnWidths).length > 0 ? { minWidth: 0 } : undefined}>
+      <table ref={tableElementRef} style={Object.keys(columnWidths).length > 0 ? { minWidth: 0 } : undefined}>
         <thead>
           {table.getHeaderGroups().map((group) => <tr key={group.id}>
             {group.headers.map((header) => {
@@ -1183,7 +1315,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
               const dragging = drag?.axis === 'column' && drag.col === col;
               const colDropSide = drop?.axis === 'column' && drop.col === col ? drop.side : undefined;
               const editingHeader = firstRowHeader && editing?.fileRow === 0 && editing.col === col;
-              const classes = `${editingHeader ? ' preview-csv-editing-cell' : ''}${dragging ? ' preview-csv-dragging' : ''}${colDropSide ? ` preview-csv-col-drop-${colDropSide}` : ''}`.trim();
+              const classes = `${editingHeader ? ' preview-csv-editing-cell' : ''}${dragging ? ' preview-csv-dragging' : ''}${colDropSide ? ` preview-csv-col-drop-${colDropSide}` : ''}${guideCol === col ? ' preview-csv-resize-guide' : ''}${col === columnsCount - 1 ? ' preview-csv-col-last' : ''}`.trim();
               return <th key={header.id} className={classes || undefined} style={widthStyle}
                 onDragOver={(event) => columnDragOver(event, col)} onDrop={(event) => dropColumn(event, col)}
                 onContextMenu={(event) => {
@@ -1222,6 +1354,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                   <i /><i /><i />
                 </span>
                 <span className="preview-csv-col-resizer" role="separator" aria-label={`调整列 ${name} 宽度`} aria-orientation="vertical"
+                  onPointerEnter={() => setHoverResizeCol(col)} onPointerLeave={() => setHoverResizeCol(null)}
                   onPointerDown={(event) => startResize(event, col)} onPointerMove={moveResize}
                   onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={endResize} />
               </th>;
@@ -1264,11 +1397,13 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                   selRight ? 'preview-csv-sel-right' : '',
                   colDropSide ? `preview-csv-col-drop-${colDropSide}` : '',
                   selected && copiedCount !== null ? 'preview-csv-copied' : '',
+                  guideCol === col ? 'preview-csv-resize-guide' : '',
+                  col === columnsCount - 1 ? 'preview-csv-col-last' : '',
                 ].filter(Boolean).join(' ');
                 return <td key={cell.id} className={className} style={widthStyle}
                   title={value ? `${value}\n点击或拖动选择，双击编辑` : '点击或拖动选择，双击编辑'}
                   onMouseDown={(event) => {
-                    if ((event.target as HTMLElement).closest('.preview-csv-editor')) return;
+                    if ((event.target as HTMLElement).closest('.preview-csv-editor, .preview-csv-col-resizer')) return;
                     if (event.button !== 0) return;
                     event.preventDefault();
                     gridRef.current?.focus({ preventScroll: true });
@@ -1288,7 +1423,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                     setSelection(range);
                   }}
                   onDoubleClick={(event) => {
-                    if ((event.target as HTMLElement).closest('.preview-csv-editor, .preview-csv-grip')) return;
+                    if ((event.target as HTMLElement).closest('.preview-csv-editor, .preview-csv-grip, .preview-csv-col-resizer')) return;
                     startEdit(fileRow, col, value);
                   }}>
                   {col === 0 && editing === null && <span className={`preview-csv-grip preview-csv-grip-row${saving || filtering ? ' preview-csv-grip-disabled' : ''}`}
@@ -1302,12 +1437,26 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                   {isEditing
                     ? <CsvCellEditor initial={editing.value} onCommit={commitEdit} onCancel={cancelEdit} />
                     : <span className="preview-csv-cell-text">{value}</span>}
+                  <span className="preview-csv-col-resizer" aria-hidden="true"
+                    onPointerEnter={() => setHoverResizeCol(col)} onPointerLeave={() => setHoverResizeCol(null)}
+                    onPointerDown={(event) => startResize(event, col)} onPointerMove={moveResize}
+                    onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={endResize} />
                 </td>;
               })}
             </tr>;
           })}
         </tbody>
       </table>
+      </div>
+      {horizontalRange > 0 && <div className="preview-csv-hscroll" ref={hscrollRef}
+        onScroll={(event) => {
+          if (resizeRef.current) return;
+          const pan = event.currentTarget.scrollLeft;
+          panRef.current = pan;
+          if (tableElementRef.current) tableElementRef.current.style.marginLeft = pan === 0 ? '' : `-${pan}px`;
+        }}>
+        <div style={{ width: tableWidth }} />
+      </div>}
       {table.getRowModel().rows.length === 0 && <div className="preview-csv-empty-state">
         <span>{data.length === 0 ? '没有数据行' : '没有匹配的行'}</span>
         {data.length === 0 && <span className="preview-csv-empty-actions">
@@ -1315,9 +1464,10 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
           <button className="preview-csv-empty-action" type="button" disabled={saving} onClick={addColumn}>新增列</button>
         </span>}
       </div>}
-    </div>
+      </>}
+    </ResizablePage>
     {menuView}
-    {openFilter && <div className="preview-csv-filter-popover" data-csv-filter={openFilter.col} style={{ left: openFilter.x, top: openFilter.y }}>
+    {doc.rows.length > 0 && openFilter && <div className="preview-csv-filter-popover" data-csv-filter={openFilter.col} style={{ left: openFilter.x, top: openFilter.y }}>
       <CsvFilterField label={headers[openFilter.col] ?? `列 ${openFilter.col + 1}`} value={getColumnFilter(openFilter.col)}
         options={columnOptions[openFilter.col] ?? []} onChange={(value) => setColumnFilter(openFilter.col, value)}
         onDone={() => { focusGrid(); setOpenFilter(null); }} />
@@ -1349,75 +1499,15 @@ function ImagePage({ src, alt }: { src: string; alt: string }) {
   return <img src={shown} alt={alt} />;
 }
 
-// The width a page takes is kept as the share of the tab it filled, so a tab that is widened or narrowed later keeps the
-// line the reader chose.
-const widthKey = 'preview-page-width';
-const minPageWidth = 200;
-
 // A page of Markdown fills the tab from its left edge, and the divider on the page's right narrows it when moved. A link
 // in it asks the tab where it goes; the click itself takes nothing anywhere.
 function MarkdownPage({ text, onLink }: { text: string; onLink: LinkClick }) {
-  const scroller = useRef<HTMLDivElement>(null);
-  const page = useRef<HTMLElement>(null);
-  const divider = useRef<HTMLDivElement>(null);
-  const dragged = useRef({ at: 0, width: 0 });
-
-  // The room the page may take: the tab, less the width the divider takes.
-  const room = () => Math.max(0, scroller.current!.clientWidth - divider.current!.offsetWidth);
-  // The divider's range and the page's width are one thing, so paint writes both.
-  const paint = (width: number) => {
-    const painted = Math.min(room(), Math.max(minPageWidth, Math.round(width)));
-    page.current!.style.width = `${painted}px`;
-    divider.current!.setAttribute('aria-valuemin', String(minPageWidth));
-    divider.current!.setAttribute('aria-valuemax', String(room()));
-    divider.current!.setAttribute('aria-valuenow', String(painted));
-  };
-  // Moving the divider is what decides the width, so it is also what keeps it.
-  const resize = (width: number) => {
-    paint(width);
-    localStorage.setItem(widthKey, String(page.current!.offsetWidth / room()));
-  };
-
-  useLayoutEffect(() => {
-    const paintKept = () => {
-      const kept = Number(localStorage.getItem(widthKey));
-      paint((kept > 0 && kept <= 1 ? kept : 1) * room());
-    };
-    paintKept();
-    const observer = new ResizeObserver(paintKept);
-    observer.observe(scroller.current!);
-    return () => observer.disconnect();
-  }, []);
-
-  return <div className="preview-scroll" ref={scroller}>
-    <div className="preview-page-row">
-      <article className="preview-markdown" ref={page}>
-        <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ a: ({ href, children }) => <a href={href} onClick={(event) => {
-          event.preventDefault();
-          if (href) onLink(href);
-        }}>{children}</a> }}>{text}</Markdown>
-      </article>
-      <div className="preview-divider" ref={divider} role="separator" aria-label="调整页面宽度" aria-orientation="vertical" tabIndex={0}
-        onPointerDown={(event) => {
-          if (event.button !== 0) return;
-          event.preventDefault();
-          dragged.current = { at: event.clientX, width: page.current!.offsetWidth };
-          event.currentTarget.setPointerCapture(event.pointerId);
-        }}
-        onPointerMove={(event) => {
-          if (event.currentTarget.hasPointerCapture(event.pointerId))
-            resize(dragged.current.width + event.clientX - dragged.current.at);
-        }}
-        onPointerUp={(event) => {
-          if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-        }}
-        onKeyDown={(event) => {
-          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-          event.preventDefault();
-          resize(page.current!.offsetWidth + (event.key === 'ArrowRight' ? 20 : -20));
-        }} />
-    </div>
-  </div>;
+  return <ResizablePage pageClassName="preview-markdown" pageTag="article">
+    <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ a: ({ href, children }) => <a href={href} onClick={(event) => {
+      event.preventDefault();
+      if (href) onLink(href);
+    }}>{children}</a> }}>{text}</Markdown>
+  </ResizablePage>;
 }
 
 type ScrollPosition = { x: number; y: number };
