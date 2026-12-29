@@ -325,7 +325,6 @@ const csvFeatures = tableFeatures({
   columnFilteringFeature,
   filteredRowModel: createFilteredRowModel(),
 });
-type CsvFilterValue = { text: string; values: string[] };
 type CsvRow = { fileRow: number; cells: string[] };
 type CsvDrag = { axis: 'row'; fileRow: number } | { axis: 'column'; col: number };
 type CsvDrop = { axis: 'row'; fileRow: number; side: 'before' | 'after' } | { axis: 'column'; col: number; side: 'before' | 'after' };
@@ -339,8 +338,7 @@ const remapColumnFilters = (filters: ColumnFiltersState, moved: (col: number) =>
     return next === null ? [] : [{ ...filter, id: `col-${next}` }];
   });
 const tsvField = (value: string) => /[\t\r\n"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
-const emptyCsvFilter = (): CsvFilterValue => ({ text: '', values: [] });
-const isCsvFilterActive = (filter: CsvFilterValue) => Boolean(filter.text.trim() || filter.values.length);
+const isCsvFilterActive = (filter: string) => Boolean(filter.trim());
 const splitCsvFilter = (text: string, separator: string) => {
   const parts: string[] = [];
   let start = 0;
@@ -359,11 +357,11 @@ const splitCsvFilter = (text: string, separator: string) => {
   return parts;
 };
 const matchesCsvFilter = (value: unknown, filterValue: unknown) => {
-  const filter = filterValue as CsvFilterValue | undefined;
+  const filter = filterValue as string | undefined;
   if (!filter) return true;
   const raw = String(value ?? '');
   const cell = raw.toLowerCase();
-  const groups = splitCsvFilter(filter.text, '||')
+  const groups = splitCsvFilter(filter, '||')
     .map((group) => splitCsvFilter(group, '&&').map((part) => part.trim()).filter(Boolean))
     .filter((group) => group.length > 0);
   const matchesExpression = groups.length === 0 || groups.some((group) =>
@@ -391,8 +389,7 @@ const matchesCsvFilter = (value: unknown, filterValue: unknown) => {
       }
       return cell.includes(condition.toLowerCase());
     }));
-  if (!matchesExpression) return false;
-  return filter.values.length === 0 || filter.values.some((picked) => picked.toLowerCase() === cell);
+  return matchesExpression;
 };
 
 function CsvCellEditor({ initial, header = false, onCommit, onCancel }: {
@@ -466,36 +463,70 @@ function CsvCellEditor({ initial, header = false, onCommit, onCancel }: {
 
 function CsvFilterField({ label, value, options, onChange, onDone }: {
   label: string;
-  value: CsvFilterValue;
+  value: string;
   options: string[];
-  onChange: (value: CsvFilterValue) => void;
+  onChange: (value: string) => void;
   onDone: () => void;
 }) {
-  const query = value.text.trim().toLowerCase();
-  const chosen = new Set(value.values);
-  const candidates = options.filter((option) => !query || option.toLowerCase().includes(query));
-  return <div className="preview-csv-filter-field" role="group" aria-label={label}>
+  const [active, setActive] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const pointerInField = useRef(false);
+  const query = value.trim().toLowerCase();
+  const candidates = options.filter((option) => {
+    if (/[\r\n]/.test(option)) return false;
+    const expression = `="${option}"`;
+    if (splitCsvFilter(expression, '||').length !== 1 || splitCsvFilter(expression, '&&').length !== 1) return false;
+    if (!matchesCsvFilter(option, expression)) return false;
+    return !query || option.toLowerCase().includes(query);
+  });
+  useEffect(() => {
+    const release = () => {
+      if (!pointerInField.current) return;
+      pointerInField.current = false;
+      const field = inputRef.current?.closest('.preview-csv-filter-field');
+      if (field && !field.contains(document.activeElement)) inputRef.current?.focus();
+    };
+    const forget = () => { pointerInField.current = false; };
+    window.addEventListener('pointerup', release);
+    window.addEventListener('pointercancel', release);
+    window.addEventListener('blur', forget);
+    return () => {
+      window.removeEventListener('pointerup', release);
+      window.removeEventListener('pointercancel', release);
+      window.removeEventListener('blur', forget);
+    };
+  }, []);
+  return <div className="preview-csv-filter-field" role="group" aria-label={label}
+    onPointerDown={() => { pointerInField.current = true; }}
+    onBlur={(event) => {
+      if (pointerInField.current) return;
+      if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+      setActive(false);
+    }}>
     <span className="preview-csv-filter-label">{label}</span>
-    <input className="preview-csv-filter-input" aria-label={`过滤 ${label}`} placeholder={`过滤 ${label}…`} value={value.text}
-      onChange={(event) => onChange({ ...value, text: event.target.value })}
+    <input ref={inputRef} className="preview-csv-filter-input" aria-label={`过滤 ${label}`} placeholder={`过滤 ${label}…`} value={value}
+      onFocus={() => setActive(true)}
+      onChange={(event) => {
+        onChange(event.target.value);
+        setActive(true);
+      }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
         if (event.key !== 'Enter' && event.key !== 'Escape') return;
         event.preventDefault();
         onDone();
       }} />
-    <span className="preview-csv-filter-hint" aria-hidden="true">包含、=&quot;exact&quot;、not xxx、&gt;10；&amp;&amp; 且，|| 或</span>
-    {candidates.length > 0 && <div className="preview-csv-filter-options" role="listbox" aria-label={`${label} 候选项`} aria-multiselectable="true">
-      {candidates.map((option) => {
-        const selected = chosen.has(option);
-        return <button key={option} type="button" role="option" aria-selected={selected}
-          className={`preview-csv-filter-option${selected ? ' preview-csv-filter-option-on' : ''}`}
-          onClick={() => {
-            const values = selected ? value.values.filter((item) => item !== option) : [...value.values, option];
-            onChange({ text: '', values });
-          }}>{option}</button>;
-      })}
+    {active && candidates.length > 0 && <div className="preview-csv-filter-options" role="listbox" aria-label={`${label} 候选项`}>
+      {candidates.map((option) => <button key={option} type="button" role="option" aria-selected="false"
+        className="preview-csv-filter-option"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => {
+          onChange(`="${option}"`);
+          inputRef.current?.focus();
+          setActive(false);
+        }}>{option}</button>)}
     </div>}
+    <span className="preview-csv-filter-hint" aria-hidden="true">包含、=&quot;exact&quot;、not xxx、&gt;10；&amp;&amp; 且，|| 或</span>
   </div>;
 }
 
@@ -901,11 +932,11 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
       setSaving(false);
     }
   };
-  const getColumnFilter = (col: number): CsvFilterValue => {
+  const getColumnFilter = (col: number): string => {
     const found = columnFilters.find((filter) => filter.id === `col-${col}`);
-    return (found?.value as CsvFilterValue | undefined) ?? emptyCsvFilter();
+    return (found?.value as string | undefined) ?? '';
   };
-  const setColumnFilter = (col: number, value: CsvFilterValue) => {
+  const setColumnFilter = (col: number, value: string) => {
     const id = `col-${col}`;
     setColumnFilters((filters) => {
       const rest = filters.filter((filter) => filter.id !== id);
@@ -1406,7 +1437,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
       document.removeEventListener('paste', pasteEvent);
     };
   });
-  const filtering = Boolean(search.trim()) || columnFilters.some((filter) => isCsvFilterActive(filter.value as CsvFilterValue));
+  const filtering = Boolean(search.trim()) || columnFilters.some((filter) => isCsvFilterActive(filter.value as string));
   const guideCol = resizingCol ?? hoverResizeCol;
   const widthLimit = maxColumnWidth > 0 ? maxColumnWidth : Number.POSITIVE_INFINITY;
   const selectionBounds = selection ? {
@@ -1674,7 +1705,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
         onDone={() => { focusGrid(); setOpenFilter(null); }} />
       <div className="preview-csv-filter-foot">
         <button className="preview-csv-filter-action" type="button" disabled={!isCsvFilterActive(getColumnFilter(openFilter.col))}
-          onClick={() => setColumnFilter(openFilter.col, emptyCsvFilter())}>清除</button>
+          onClick={() => setColumnFilter(openFilter.col, '')}>清除</button>
         <button className="preview-csv-filter-action" type="button" onClick={() => { focusGrid(); setOpenFilter(null); }}>完成</button>
       </div>
     </div>}
