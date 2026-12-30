@@ -1893,5 +1893,16 @@ export function mount(_container: HTMLElement, ui: UiContext) {
       if (current?.holder === holder) { scheduleRefresh(tab, current); break; }
     }
   });
-  return () => { offWorkspace(); offOpen(); offChanged(); waiting.clear(); };
+  const offStatusQuery = ui.ui.subscribe<{ nonce?: unknown; workspaceId?: unknown }>('status-query', ({ nonce, workspaceId } = {}) => {
+    if (typeof nonce !== 'number') return;
+    const asked = typeof workspaceId === 'string' ? workspaceId : undefined;
+    if (asked !== undefined && activeWorkspaceId !== asked) return;
+    const tab = tabs.get(asked ?? activeWorkspaceId ?? '');
+    const file = tab && tab.index >= 0 ? tab.history[tab.index] : undefined;
+    if (!file) return;
+    void ui.ui.request('status-reply', { nonce, file }).catch((error: Error) => {
+      context.log.warn(`Preview status reply: ${error.message}`);
+    });
+  });
+  return () => { offWorkspace(); offOpen(); offChanged(); offStatusQuery(); waiting.clear(); };
 }

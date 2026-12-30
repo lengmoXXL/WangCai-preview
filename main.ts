@@ -94,6 +94,24 @@ export function activate(context: MainContext) {
   const offStat = context.ui.handle('stat', ({ machine, path }: { machine: FileClick['machine']; path: string }) =>
     withConnection(machine, async (connection) => (await connection.fs.stat(path))?.isDirectory ?? null));
 
+  let statusAsk = 0;
+  const statusWaiters = new Map<number, { resolve: (file: FileClick | undefined) => void; timer: ReturnType<typeof setTimeout> }>();
+  const offStatusReply = context.ui.handle('status-reply', ({ nonce, file }: { nonce?: unknown; file?: unknown }) => {
+    if (typeof nonce !== 'number') return;
+    const pending = statusWaiters.get(nonce);
+    if (!pending || !file || typeof file !== 'object' || (file as FileClick).type !== 'file') return;
+    statusWaiters.delete(nonce);
+    clearTimeout(pending.timer);
+    pending.resolve(file as FileClick);
+  });
+  const offStatus = context.ui.handle('status', (request?: { workspaceId?: unknown }) => new Promise<FileClick | undefined>((resolve) => {
+    const nonce = ++statusAsk;
+    const timer = setTimeout(() => { statusWaiters.delete(nonce); resolve(undefined); }, 500);
+    statusWaiters.set(nonce, { resolve, timer });
+    const workspaceId = typeof request?.workspaceId === 'string' ? request.workspaceId : undefined;
+    context.ui.publish('status-query', workspaceId === undefined ? { nonce } : { nonce, workspaceId });
+  }));
+
   return async () => {
     offRead();
     offWatch();
@@ -101,6 +119,10 @@ export function activate(context: MainContext) {
     offCopy();
     offPaste();
     offStat();
+    offStatusReply();
+    offStatus();
+    for (const pending of statusWaiters.values()) { clearTimeout(pending.timer); pending.resolve(undefined); }
+    statusWaiters.clear();
     lifetime.abort();
     for (const holder of watchers.keys()) stopWatching(holder);
     for (const release of connections) release();
