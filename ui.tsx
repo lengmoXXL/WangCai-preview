@@ -1753,7 +1753,7 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
     const target = event.target instanceof Element ? event.target : document.documentElement;
     target.setAttribute('data-scrolling', '');
     clearTimeout(idle.get(target));
-    idle.set(target, setTimeout(() => target.removeAttribute('data-scrolling'), 700));
+    idle.set(target, setTimeout(() => target.removeAttribute('data-scrolling'), 5000));
   }, { capture: true, passive: true });
   ${followLinks ? linkTracker : ''}
   window.addEventListener('message', (event) => {
