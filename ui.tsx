@@ -265,7 +265,6 @@ function CsvPreview({ file, content, failed, back, forward, reload }: {
   forward?: () => void;
   reload?: () => void;
 }) {
-  const [firstRowHeader, setFirstRowHeader] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
   const closeSearch = () => {
@@ -285,14 +284,9 @@ function CsvPreview({ file, content, failed, back, forward, reload }: {
         onClick={() => searchOpen ? closeSearch() : setSearchOpen(true)}>
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2" /><path d="m10.2 10.2 3.3 3.3" /></svg>
       </button>
-      <button className="preview-header-switch" type="button" role="switch" aria-checked={firstRowHeader}
-        title="把第一行当作表头" onClick={() => setFirstRowHeader((value) => !value)}>
-        <span>首行表头</span>
-        <i aria-hidden="true" />
-      </button>
     </Header>
     {content === undefined ? <div className="preview-message">{failed ? '读取失败' : '正在读取…'}</div>
-      : <CsvPage text={content} file={file} firstRowHeader={firstRowHeader} search={search} searchOpen={searchOpen} />}
+      : <CsvPage text={content} file={file} search={search} searchOpen={searchOpen} />}
   </>;
 }
 
@@ -598,10 +592,9 @@ function ResizablePage({ pageClassName, pageTag = 'div', onScroll, children }: {
 
 // A CSV page shows the parsed table; filtering changes only the view, while edits to cells or rows and columns
 // write the table back to the file. Clicking or dragging selects cells.
-function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
+function CsvPage({ text, file, search, searchOpen }: {
   text: string;
   file: FileClick;
-  firstRowHeader: boolean;
   search: string;
   searchOpen: boolean;
 }) {
@@ -684,18 +677,6 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     selectingRef.current = false;
     setSelection(null);
   }, [text, columnFilters, search]);
-  useEffect(() => {
-    setEditing(null);
-    setMenu(null);
-    setOpenFilter(null);
-    dragRef.current = null;
-    setDrag(null);
-    setDrop(null);
-    selectingRef.current = false;
-    selectionRef.current = null;
-    setSelection(null);
-    setCopiedCount(null);
-  }, [firstRowHeader]);
   useEffect(() => () => { clearTimeout(copyTimer.current); }, []);
   useEffect(() => {
     if (searchWasOpen.current && !searchOpen) gridRef.current?.focus({ preventScroll: true });
@@ -776,14 +757,14 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     };
   }, [openFilter]);
 
-  const dataStart = firstRowHeader ? 1 : 0;
+  const dataStart = 1;
   const columnsCount = useMemo(
     () => doc.rows.reduce((width, row) => Math.max(width, row.length), 0),
     [doc.rows],
   );
   const headers = useMemo(
-    () => Array.from({ length: columnsCount }, (_, col) => firstRowHeader ? doc.rows[0]?.[col] || `列 ${col + 1}` : `列 ${col + 1}`),
-    [columnsCount, doc.rows, firstRowHeader],
+    () => Array.from({ length: columnsCount }, (_, col) => doc.rows[0]?.[col] || `列 ${col + 1}`),
+    [columnsCount, doc.rows],
   );
   const data = useMemo(
     () => doc.rows.slice(dataStart).map((cells, offset) => ({ fileRow: offset + dataStart, cells })),
@@ -1100,7 +1081,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
   const addRow = () => {
     focusGrid();
     if (doc.rows.length === 0) {
-      void save({ ...doc, rows: firstRowHeader ? [[''], ['']] : [['']] }, undefined, () => ({}));
+      void save({ ...doc, rows: [[''], ['']] }, undefined, () => ({}));
       return;
     }
     insertRow(doc.rows.length, -1);
@@ -1255,7 +1236,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
     const currentColumns = current.rows.reduce((widest, row) => Math.max(widest, row.length), 0);
     const requiredColumns = Math.max(currentColumns, colStart + width);
     const rows = current.rows.map((row) => row.slice());
-    if (firstRowHeader && requiredColumns > currentColumns && rows[0]) {
+    if (requiredColumns > currentColumns && rows[0]) {
       while (rows[0].length < requiredColumns) rows[0].push('');
     }
     for (let offset = 0; offset < matrix.length; offset += 1) {
@@ -1529,7 +1510,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                 : { width: Math.min(width, widthLimit), maxWidth: Math.min(width, widthLimit) };
               const dragging = drag?.axis === 'column' && drag.col === col;
               const colDropSide = drop?.axis === 'column' && drop.col === col ? drop.side : undefined;
-              const editingHeader = firstRowHeader && editing?.fileRow === 0 && editing.col === col;
+              const editingHeader = editing?.fileRow === 0 && editing.col === col;
               const classes = `${editingHeader ? ' preview-csv-editing-cell' : ''}${dragging ? ' preview-csv-dragging' : ''}${colDropSide ? ` preview-csv-col-drop-${colDropSide}` : ''}${guideCol === col ? ' preview-csv-resize-guide' : ''}${col === columnsCount - 1 ? ' preview-csv-col-last' : ''}`.trim();
               return <th key={header.id} className={classes || undefined} style={widthStyle}
                 onDragOver={(event) => columnDragOver(event, col)} onDrop={(event) => dropColumn(event, col)}
@@ -1538,7 +1519,7 @@ function CsvPage({ text, file, firstRowHeader, search, searchOpen }: {
                   openMenu({ kind: 'column', col }, event.clientX, event.clientY);
                 }}
                 onDoubleClick={(event) => {
-                  if (!firstRowHeader || (event.target as HTMLElement).closest('button, .preview-csv-editor, .preview-csv-grip, .preview-csv-col-resizer')) return;
+                  if ((event.target as HTMLElement).closest('button, .preview-csv-editor, .preview-csv-grip, .preview-csv-col-resizer')) return;
                   startEdit(0, col, doc.rows[0]?.[col] ?? '');
                 }}>
                 {col === 0 && <span className="preview-csv-grip preview-csv-grip-row preview-csv-grip-first-row"
