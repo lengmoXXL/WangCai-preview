@@ -14,7 +14,7 @@ let font: Font;
 let activeWorkspaceId: string | undefined;
 let context: UiContext;
 
-type Shown = { file?: FileClick; content?: string; failed?: boolean };
+type Shown = { file?: FileClick; content?: string; failed?: boolean; revision?: number };
 type VisitState = {
   file: FileClick;
   holder?: string;
@@ -22,6 +22,9 @@ type VisitState = {
   timer?: ReturnType<typeof setTimeout>;
   result?: { content: string } | { failed: true };
   failure?: string;
+  related: string[];
+  revision?: number;
+  force?: boolean;
 };
 type Tab = {
   key: string;
@@ -60,16 +63,20 @@ const readContent = async ({ machine, path }: FileClick, signal: AbortSignal) =>
   catch { throw new Error(noPreview); }
 };
 
-const refresh = async (tab: Tab, visit: VisitState) => {
+const refresh = async (tab: Tab, visit: VisitState, force = false) => {
   visit.reading?.abort();
   const reading = visit.reading = new AbortController();
   let same = false;
+  let relatedChanged = false;
   try {
     const content = await readContent(visit.file, reading.signal);
     if (reading.signal.aborted) return;
     same = visit.result !== undefined && 'content' in visit.result && visit.result.content === content;
     visit.failure = undefined;
     visit.result = { content };
+    const related = kindOf(visit.file.path) === 'html' ? htmlReferences(content, visit.file) : [];
+    relatedChanged = JSON.stringify(related) !== JSON.stringify(visit.related);
+    visit.related = related;
   } catch (problem) {
     if (reading.signal.aborted) return;
     const message = (problem as Error).message;
@@ -78,22 +85,33 @@ const refresh = async (tab: Tab, visit: VisitState) => {
     visit.result = { failed: true };
   }
   visit.reading = undefined;
-  if (!same) tab.paint();
+  if (relatedChanged && visit.holder) {
+    watch(visit.holder, visit.file, () => {
+      if (tab.visit === visit) scheduleRefresh(tab, visit);
+    }, visit.related);
+  }
+  if (!same || force) {
+    visit.revision = (visit.revision ?? 0) + 1;
+    tab.paint();
+  }
 };
 
 // A save reaches a file in more than one event (truncate, write, rename), so changes wait out the burst before a read.
 const watchDelay = 80;
-const scheduleRefresh = (tab: Tab, visit: VisitState) => {
+const scheduleRefresh = (tab: Tab, visit: VisitState, force = false) => {
+  if (force) visit.force = true;
   clearTimeout(visit.timer);
   visit.timer = setTimeout(() => {
     visit.timer = undefined;
-    void refresh(tab, visit);
+    const forced = visit.force ?? false;
+    visit.force = false;
+    void refresh(tab, visit, forced);
   }, watchDelay);
 };
 
-const watch = (holder: string, file?: FileClick, afterWatch?: () => void) => {
-  void context.ui.request('watch', file ? { holder, machine: file.machine, path: file.path } : { holder }).then(() => {
-    afterWatch?.();
+const watch = (holder: string, file?: FileClick, afterWatch?: () => void, related: string[] = []) => {
+  void context.ui.request<boolean>('watch', file ? { holder, machine: file.machine, path: file.path, related } : { holder }).then((installed) => {
+    if (installed) afterWatch?.();
   }).catch((error: Error) => {
     // Watching only adds auto-refresh; a failed watch leaves the current preview readable and reloadable.
     context.log.warn(`Preview watch: ${error.message}`);
@@ -105,13 +123,13 @@ const reload = (tab: Tab) => {
   if (!visit?.holder) return;
   watch(visit.holder, visit.file, () => {
     // A change between the read and the watch becoming active must not be missed.
-    if (tab.visit === visit) scheduleRefresh(tab, visit);
-  });
+    if (tab.visit === visit) scheduleRefresh(tab, visit, kindOf(visit.file.path) === 'html');
+  }, visit.related);
   if (visit.result && 'failed' in visit.result) {
     visit.result = undefined;
     tab.paint();
   }
-  void refresh(tab, visit);
+  void refresh(tab, visit, kindOf(visit.file.path) === 'html');
 };
 
 const stopShowing = (tab: Tab) => {
@@ -126,7 +144,7 @@ const show = (tab: Tab, file: FileClick) => {
   stopShowing(tab);
   // History can return the same file object, but its read and watch belong to this visit.
   const holder = kindOf(file.path) === 'other' ? undefined : crypto.randomUUID();
-  const visit = tab.visit = { file, holder };
+  const visit = tab.visit = { file, holder, related: [] };
   tab.paint();
   if (holder) {
     watch(holder, file, () => {
@@ -152,7 +170,7 @@ const step = (tab: Tab, by: number) => {
   show(tab, entry);
 };
 
-const linkPath = (href: string, page: FileClick) => {
+function linkPath(href: string, page: FileClick) {
   const named = href.split(/[?#]/)[0];
   if (!named) return undefined;
   let written = named;
@@ -169,7 +187,30 @@ const linkPath = (href: string, page: FileClick) => {
     else steps.push(part);
   }
   return `/${steps.join('/')}`;
-};
+}
+
+function htmlReferences(html: string, page: FileClick) {
+  const references: string[] = [];
+  for (const match of html.matchAll(/\b(?:src|href|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    references.push(match[1] ?? match[2] ?? match[3] ?? '');
+  }
+  for (const match of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    for (const candidate of (match[1] ?? match[2] ?? match[3] ?? '').split(',')) {
+      references.push(candidate.trim().split(/\s+/)[0] ?? '');
+    }
+  }
+  for (const match of html.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) {
+    references.push(match[1] ?? match[2] ?? match[3] ?? '');
+  }
+  const paths = new Set<string>();
+  for (const reference of references) {
+    const href = reference.trim();
+    if (!href || href.startsWith('#') || href.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
+    const path = linkPath(href, page);
+    if (path && path !== page.path) paths.add(path);
+  }
+  return [...paths].sort();
+}
 
 const follow = async (tab: Tab, href: string) => {
   const source = tab.visit;
@@ -216,7 +257,7 @@ export function open(scope: UiContext, record?: TabRecord) {
   tabs.set(key, view);
   scope.host.tabs({ ...identity, workspaceId, mount(container) {
     const root = createRoot(container);
-    view.paint = () => root.render(<Page shown={{ file: view.visit?.file, ...view.visit?.result }}
+    view.paint = () => root.render(<Page shown={{ file: view.visit?.file, ...view.visit?.result, revision: view.visit?.revision }}
       back={view.index > 0 ? () => step(view, -1) : undefined}
       forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
       reload={view.visit?.holder ? () => reload(view) : undefined}
@@ -311,7 +352,7 @@ function Page({ shown, back, forward, reload, follow }: {
           : shown.content === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
           : kind === 'image' ? <div className="preview-image"><ImagePage src={shown.content} alt={file.path} /></div>
           : kind === 'markdown' ? <MarkdownPage text={shown.content} onLink={follow} />
-          : <HtmlFrame text={shown.content} />}
+          : <HtmlFrame text={shown.content} version={shown.revision ?? 0} />}
       </>}
   </section>;
 }
@@ -1782,11 +1823,13 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
 
 // The document asks for its content once, when it loads; the listener goes in before the frame loads, which is when
 // the document asks for what to show.
-function HtmlFrame({ text }: { text: string }) {
+function HtmlFrame({ text, version }: { text: string; version: number }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const scroll = useRef<ScrollPosition>({ x: 0, y: 0 });
   const latest = useRef(text);
+  const latestVersion = useRef(version);
   const sent = useRef<string | null>(null);
+  const sentVersion = useRef(-1);
   const shell = useRef(false);
   const ready = useRef(false);
   const readyEver = useRef(false);
@@ -1799,7 +1842,10 @@ function HtmlFrame({ text }: { text: string }) {
     // A page whose CSP blocks the tracker never reports ready; its frame can still be reloaded with the new text.
     fallback.current = setTimeout(() => {
       if (ready.current) return;
-      if (!readyEver.current && sent.current === latest.current) { untracked.current = true; return; }
+      if (!readyEver.current && sent.current === latest.current && sentVersion.current === latestVersion.current) {
+        untracked.current = true;
+        return;
+      }
       setGeneration((value) => value + 1);
     }, 1000);
   };
@@ -1809,8 +1855,10 @@ function HtmlFrame({ text }: { text: string }) {
     if (untracked.current) { untracked.current = false; setGeneration((value) => value + 1); return; }
     if (!ready.current) return;
     const next = latest.current;
-    if (sent.current === next) return;
+    const nextVersion = latestVersion.current;
+    if (sent.current === next && sentVersion.current === nextVersion) return;
     sent.current = next;
+    sentVersion.current = nextVersion;
     ready.current = false;
     arm();
     target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true) }, '*');
@@ -1818,14 +1866,16 @@ function HtmlFrame({ text }: { text: string }) {
 
   useLayoutEffect(() => {
     latest.current = text;
+    latestVersion.current = version;
     sync();
-  }, [text]);
+  }, [text, version]);
   useLayoutEffect(() => {
     shell.current = false;
     ready.current = false;
     readyEver.current = false;
     untracked.current = false;
     sent.current = null;
+    sentVersion.current = -1;
     clearTimeout(fallback.current);
   }, [generation]);
   useLayoutEffect(() => {
@@ -1838,6 +1888,7 @@ function HtmlFrame({ text }: { text: string }) {
         ready.current = false;
         const next = latest.current;
         sent.current = next;
+        sentVersion.current = latestVersion.current;
         arm();
         target.postMessage(next + pageTracker(scroll.current, false), '*');
         return;
@@ -1890,7 +1941,7 @@ export function mount(_container: HTMLElement, ui: UiContext) {
   const offChanged = ui.ui.subscribe<string>('changed', (holder) => {
     for (const tab of tabs.values()) {
       const current = tab.visit;
-      if (current?.holder === holder) { scheduleRefresh(tab, current); break; }
+      if (current?.holder === holder) { scheduleRefresh(tab, current, kindOf(current.file.path) === 'html'); break; }
     }
   });
   const offStatusQuery = ui.ui.subscribe<{ nonce?: unknown; workspaceId?: unknown }>('status-query', ({ nonce, workspaceId } = {}) => {

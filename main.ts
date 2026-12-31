@@ -43,35 +43,50 @@ export function activate(context: MainContext) {
     watchers.delete(holder);
     watch?.close?.();
   };
-  const offWatch = context.ui.handle('watch', async ({ holder, machine, path }: { holder: string; machine?: FileClick['machine']; path?: string }) => {
+  const offWatch = context.ui.handle('watch', async ({ holder, machine, path, related }: { holder: string; machine?: FileClick['machine']; path?: string; related?: unknown }) => {
     if (machine === undefined || path === undefined) {
       stopWatching(holder);
-      return;
+      return false;
     }
-    const key = `${machineKey(machine)}|${path}`;
+    const targets = [...new Set([
+      path,
+      ...(Array.isArray(related) ? related.filter((item): item is string => typeof item === 'string' && item.length > 0) : []),
+    ])].sort();
+    const key = `${machineKey(machine)}|${JSON.stringify(targets)}`;
     // Commands can repeat a watch request with the same holder while it is still connecting.
-    if (watchers.get(holder)?.key === key) return;
+    if (watchers.get(holder)?.key === key) return false;
     stopWatching(holder);
     const watch: Watch = { key };
     watchers.set(holder, watch);
+    let installed = false;
     try {
       await withConnection(machine, async (connection, keep) => {
         if (watchers.get(holder) !== watch) return;
-        const stop = await connection.fs.watch(path, {}, () => {
-          if (watchers.get(holder) === watch) context.ui.publish('changed', holder);
-        }).catch((error) => {
-          // Auto-refresh is best-effort: a file that cannot be watched still previews and can be reloaded by hand.
-          context.log.warn(`Preview watch for ${path}: ${error instanceof Error ? error.message : String(error)}`);
-          return undefined;
-        });
-        if (!stop) return;
-        if (watchers.get(holder) !== watch) { stop(); return; }
+        const stops: (() => void)[] = [];
+        for (const target of targets) {
+          const stop = await connection.fs.watch(target, {}, () => {
+            if (watchers.get(holder) === watch) context.ui.publish('changed', holder);
+          }).catch((error) => {
+            // Auto-refresh is best-effort: a file that cannot be watched still previews and can be reloaded by hand.
+            context.log.warn(`Preview watch for ${target}: ${error instanceof Error ? error.message : String(error)}`);
+            return undefined;
+          });
+          if (watchers.get(holder) !== watch) {
+            stop?.();
+            for (const close of stops) close();
+            return;
+          }
+          if (stop) stops.push(stop);
+        }
+        if (stops.length === 0) return;
         const release = keep();
-        watch.close = () => { try { stop(); } finally { release(); } };
+        watch.close = () => { try { for (const stop of stops) stop(); } finally { release(); } };
+        installed = true;
       });
     } finally {
       if (!watch.close && watchers.get(holder) === watch) watchers.delete(holder);
     }
+    return installed;
   });
 
   const offWrite = context.ui.handle('write', ({ machine, path, text }: { machine: FileClick['machine']; path: string; text: string }) =>

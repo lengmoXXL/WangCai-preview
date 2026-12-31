@@ -1207,6 +1207,31 @@ test('a window with two workspaces keeps a preview of its own in each', { timeou
   assert.deepEqual(errors, []);
 }));
 
+test('a page of its own reloads when a referenced local file changes, even while another tab is shown', { timeout: 180000 }, () => withWindow('wangcai-preview-html-asset-watch', { workspaces: ['terminal-agent'], tabs: ['preview', 'files'] }, async ({ home, page, errors }) => {
+  const html = join(home, 'page.html');
+  const picture = join(home, 'pic.png');
+  const written = '<!doctype html><html><body><h1>Asset title</h1><a href="pic.png">local file</a><script>document.body.dataset.load = String(Math.random());</script></body></html>';
+  writeFileSync(picture, png);
+  writeFileSync(html, written);
+  await openPreview(page);
+  await send(page, { type: 'file', machine, path: html });
+  const frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Asset title' }).waitFor();
+  await page.waitForTimeout(400);
+  const firstLoad = await frame.locator('body').getAttribute('data-load');
+  assert.ok(firstLoad);
+  writeFileSync(picture, Buffer.concat([png, Buffer.from('\n')]));
+  await until(async () => (await frame.locator('body').getAttribute('data-load')) !== firstLoad);
+  const secondLoad = await frame.locator('body').getAttribute('data-load');
+  await page.locator('.sidebar-tab').filter({ hasText: '文件' }).click();
+  await page.waitForTimeout(200);
+  writeFileSync(picture, Buffer.concat([png, Buffer.from('\n\n')]));
+  await page.waitForTimeout(300);
+  await page.locator('.sidebar-tab').filter({ hasText: '预览' }).click();
+  await until(async () => (await frame.locator('body').getAttribute('data-load')) !== secondLoad);
+  assert.deepEqual(errors, []);
+}));
+
 test('a page of its own is shown again where it was when the file changes', { timeout: 180000 }, () => withWindow('wangcai-preview-html-watch', lists, async ({ home, page, errors }) => {
   const html = join(home, 'page.html');
   const written = (title, height = 4000) => `<!doctype html><html><body><h1>${title}</h1><div style="height:${height}px"></div></body></html>`;
