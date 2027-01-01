@@ -1,26 +1,29 @@
 import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import Markdown from 'react-markdown';
+import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { columnFilteringFeature, createColumnHelper, createFilteredRowModel, tableFeatures, useTable, type ColumnDef, type ColumnFiltersState } from '@tanstack/react-table';
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { parseCsv, parseTsv, serializeCsv, type CsvDocument } from './csv';
-import { imageMime, kindOf, machineKey, noPreview, pieceSize, type FileClick, type Font } from './shared';
+import { imageMime, kindOf, machineKey, noPreview, pieceSize, type FileClick, type Font, type Kind } from './shared';
 import './style.css';
 
 let preview: { url: string; message: string };
 let font: Font;
 let activeWorkspaceId: string | undefined;
+let activeMachine: WorkspaceActive['machine'] | undefined;
 let context: UiContext;
 
-type Shown = { file?: FileClick; content?: string; failed?: boolean; revision?: number };
+type CmdSource = { query: string; href: string; cwd: string };
+type PreviewFile = FileClick & { command?: CmdSource };
+type Shown = { file?: PreviewFile; address?: string; content?: string; kind?: Kind; failed?: boolean; revision?: number };
 type VisitState = {
-  file: FileClick;
+  file: PreviewFile;
   holder?: string;
   reading?: AbortController;
   timer?: ReturnType<typeof setTimeout>;
-  result?: { content: string } | { failed: true };
+  result?: { content: string; kind: Kind } | { failed: true };
   failure?: string;
   related: string[];
   revision?: number;
@@ -29,7 +32,7 @@ type VisitState = {
 type Tab = {
   key: string;
   visit?: VisitState;
-  history: FileClick[];
+  history: PreviewFile[];
   index: number;
   paint: () => void;
 };
@@ -39,7 +42,7 @@ const waiting = new Map<string, FileClick>();
 const identity = { id: 'preview', title: '预览' };
 export const title = identity.title;
 
-const readContent = async ({ machine, path }: FileClick, signal: AbortSignal) => {
+const readPieces = async ({ machine, path }: FileClick, signal: AbortSignal) => {
   const pieces: Uint8Array<ArrayBuffer>[] = [];
   for (let index = 0; ; index++) {
     const piece = await context.ui.request<Uint8Array<ArrayBuffer>>('read', { machine, path, index });
@@ -47,18 +50,25 @@ const readContent = async ({ machine, path }: FileClick, signal: AbortSignal) =>
     pieces.push(piece);
     if (piece.length < pieceSize) break;
   }
-  const mime = imageMime(path);
+  return pieces;
+};
+
+const piecesDataUrl = (pieces: BlobPart[], mime: string) => new Promise<string>((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result as string);
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(new Blob(pieces, { type: mime }));
+});
+
+const readContent = async (file: FileClick, signal: AbortSignal) => {
+  const pieces = await readPieces(file, signal);
+  const mime = imageMime(file.path);
   if (mime) {
     // The browser's policy allows a data URL here.
-    return new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(new Blob(pieces, { type: mime }));
-    });
+    return piecesDataUrl(pieces, mime);
   }
   // A UTF-8 character can straddle two pieces. CSV keeps its BOM so parse/serialize can write it back unchanged.
-  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: kindOf(path) === 'csv' });
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: kindOf(file.path) === 'csv' });
   try { return pieces.map((piece, at) => decoder.decode(piece, { stream: at < pieces.length - 1 })).join(''); }
   catch { throw new Error(noPreview); }
 };
@@ -69,12 +79,28 @@ const refresh = async (tab: Tab, visit: VisitState, force = false) => {
   let same = false;
   let relatedChanged = false;
   try {
-    const content = await readContent(visit.file, reading.signal);
-    if (reading.signal.aborted) return;
-    same = visit.result !== undefined && 'content' in visit.result && visit.result.content === content;
+    let content: string;
+    let kind: Kind;
+    if (visit.file.command) {
+      const command = visit.file.command;
+      const result = await context.ui.request<{ code: number; stdout: string; stderr: string }>('run', {
+        machine: visit.file.machine, path: visit.file.path, query: command.query, cwd: command.cwd,
+      });
+      if (reading.signal.aborted) return;
+      if (result.code !== 0) throw new Error(result.stderr.trim() || `命令退出码 ${result.code}`);
+      const output = await prepareCommandOutput(result.stdout, visit.file, reading.signal);
+      if (reading.signal.aborted) return;
+      content = output.content;
+      kind = output.kind;
+    } else {
+      content = await readContent(visit.file, reading.signal);
+      if (reading.signal.aborted) return;
+      kind = kindOf(visit.file.path);
+    }
+    same = visit.result !== undefined && 'content' in visit.result && visit.result.content === content && visit.result.kind === kind;
     visit.failure = undefined;
-    visit.result = { content };
-    const related = kindOf(visit.file.path) === 'html' ? htmlReferences(content, visit.file) : [];
+    visit.result = { content, kind };
+    const related = !visit.file.command && kind === 'html' ? htmlReferences(content, visit.file) : [];
     relatedChanged = JSON.stringify(related) !== JSON.stringify(visit.related);
     visit.related = related;
   } catch (problem) {
@@ -120,16 +146,18 @@ const watch = (holder: string, file?: FileClick, afterWatch?: () => void, relate
 
 const reload = (tab: Tab) => {
   const visit = tab.visit;
-  if (!visit?.holder) return;
-  watch(visit.holder, visit.file, () => {
-    // A change between the read and the watch becoming active must not be missed.
-    if (tab.visit === visit) scheduleRefresh(tab, visit, kindOf(visit.file.path) === 'html');
-  }, visit.related);
+  if (!visit) return;
+  if (visit.holder) {
+    watch(visit.holder, visit.file, () => {
+      // A change between the read and the watch becoming active must not be missed.
+      if (!visit.file.command && tab.visit === visit) scheduleRefresh(tab, visit, kindOf(visit.file.path) === 'html');
+    }, visit.related);
+  }
   if (visit.result && 'failed' in visit.result) {
     visit.result = undefined;
     tab.paint();
   }
-  void refresh(tab, visit, kindOf(visit.file.path) === 'html');
+  void refresh(tab, visit, Boolean(visit.file.command) || kindOf(visit.file.path) === 'html');
 };
 
 const stopShowing = (tab: Tab) => {
@@ -140,24 +168,31 @@ const stopShowing = (tab: Tab) => {
   if (visit?.holder) watch(visit.holder);
 };
 
-const show = (tab: Tab, file: FileClick) => {
+const show = (tab: Tab, file: PreviewFile) => {
   stopShowing(tab);
   // History can return the same file object, but its read and watch belong to this visit.
-  const holder = kindOf(file.path) === 'other' ? undefined : crypto.randomUUID();
+  const holder = file.command || kindOf(file.path) !== 'other' ? crypto.randomUUID() : undefined;
   const visit = tab.visit = { file, holder, related: [] };
   tab.paint();
   if (holder) {
     watch(holder, file, () => {
       // A change between the read and the watch becoming active must not be missed.
-      if (tab.visit === visit) scheduleRefresh(tab, visit);
+      if (!file.command && tab.visit === visit) scheduleRefresh(tab, visit);
     });
     void refresh(tab, visit);
   }
 };
 
-const navigate = (tab: Tab, file: FileClick) => {
+const navigate = (tab: Tab, file: PreviewFile) => {
   const standing = tab.history[tab.index];
-  if (standing?.path === file.path && machineKey(standing.machine) === machineKey(file.machine)) return;
+  if (standing
+    && standing.path === file.path
+    && machineKey(standing.machine) === machineKey(file.machine)
+    && Boolean(standing.command) === Boolean(file.command)
+    && standing.command?.query === file.command?.query) {
+    if (file.command && tab.visit) void refresh(tab, tab.visit);
+    return;
+  }
   tab.history = [...tab.history.slice(0, tab.index + 1), file];
   tab.index++;
   show(tab, file);
@@ -170,16 +205,17 @@ const step = (tab: Tab, by: number) => {
   show(tab, entry);
 };
 
-function linkPath(href: string, page: FileClick) {
-  const named = href.split(/[?#]/)[0];
-  if (!named) return undefined;
-  let written = named;
+function decodePath(path: string) {
   try {
-    written = decodeURIComponent(named);
+    return decodeURIComponent(path);
   } catch {
     // A name the browser cannot decode is taken as it was written, which is what the file is called.
+    return path;
   }
-  const from = written.startsWith('/') ? '' : page.path.slice(0, page.path.lastIndexOf('/') + 1);
+}
+
+function resolveInDirectory(baseDir: string, written: string) {
+  const from = written.startsWith('/') ? '' : `${baseDir.replace(/\/$/, '')}/`;
   const steps: string[] = [];
   for (const part of `${from}${written}`.split('/')) {
     if (part === '' || part === '.') continue;
@@ -189,27 +225,376 @@ function linkPath(href: string, page: FileClick) {
   return `/${steps.join('/')}`;
 }
 
+function linkPath(href: string, page: FileClick) {
+  const named = href.split(/[?#]/)[0];
+  if (!named) return undefined;
+  return resolveInDirectory(page.path.slice(0, page.path.lastIndexOf('/')), decodePath(named));
+}
+
+function filePathFromHref(href: string, baseDir: string) {
+  const named = href.slice('file://'.length).split(/[?#]/)[0];
+  if (!named) return undefined;
+  return resolveInDirectory(baseDir, decodePath(named));
+}
+
+type TagAttribute = {
+  name: string;
+  rawName: string;
+  value: string;
+  quote: '"' | "'" | '';
+  equals: string;
+  space: string;
+  start: number;
+  end: number;
+  raw: string;
+};
+
+function tagAttributes(tag: string): TagAttribute[] {
+  const nameEnd = /^<[a-zA-Z][^\s/>]*/.exec(tag)?.[0].length ?? 0;
+  const end = tag.endsWith('/>') ? tag.length - 2 : tag.length - 1;
+  const pattern = /(\s+)([^\s"'=<>`/]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const attrs: TagAttribute[] = [];
+  for (const match of tag.slice(nameEnd, end).matchAll(pattern)) {
+    const start = nameEnd + (match.index ?? 0);
+    attrs.push({
+      name: match[2]!.toLowerCase(),
+      rawName: match[2]!,
+      value: match[4] ?? match[5] ?? match[6] ?? '',
+      quote: match[4] !== undefined ? '"' : match[5] !== undefined ? "'" : '',
+      equals: match[3] ?? '',
+      space: match[1]!,
+      start,
+      end: start + match[0].length,
+      raw: match[0],
+    });
+  }
+  return attrs;
+}
+
+function findAttribute(tag: string, name: string) {
+  return tagAttributes(tag).find((attr) => attr.name === name);
+}
+
+async function rewriteTagAttributes(tag: string, rewrite: (attr: TagAttribute) => Promise<string | undefined> | string | undefined) {
+  let output = '';
+  let last = 0;
+  for (const attr of tagAttributes(tag)) {
+    const replacement = await rewrite(attr);
+    if (replacement === undefined) continue;
+    output += tag.slice(last, attr.start) + replacement;
+    last = attr.end;
+  }
+  return output + tag.slice(last);
+}
+
+function srcsetUrls(value: string) {
+  const urls: string[] = [];
+  let at = 0;
+  while (at < value.length) {
+    while (at < value.length && /[\s,]/.test(value[at]!)) at += 1;
+    if (at >= value.length) break;
+    const start = at;
+    const data = value.slice(at, at + 5).toLowerCase() === 'data:';
+    while (at < value.length && !/\s/.test(value[at]!) && (data || value[at] !== ',')) at += 1;
+    urls.push(value.slice(start, at));
+    while (at < value.length && value[at] !== ',') at += 1;
+    if (at < value.length) at += 1;
+  }
+  return urls;
+}
+
+function cssReferences(css: string) {
+  return [...css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)].map((match) => match[1] ?? match[2] ?? match[3] ?? '');
+}
+
 function htmlReferences(html: string, page: FileClick) {
   const references: string[] = [];
-  for (const match of html.matchAll(/\b(?:src|href|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
-    references.push(match[1] ?? match[2] ?? match[3] ?? '');
-  }
-  for (const match of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
-    for (const candidate of (match[1] ?? match[2] ?? match[3] ?? '').split(',')) {
-      references.push(candidate.trim().split(/\s+/)[0] ?? '');
+  const tokens = /<!--[\s\S]*?-->|<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\/\1>|<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+  for (const match of html.matchAll(tokens)) {
+    if (match[0].startsWith('<!--')) continue;
+    if (match[1]?.toLowerCase() === 'style') references.push(...cssReferences(match[2] ?? ''));
+    const tag = match[1]
+      ? /^<[a-zA-Z][^\s/>]*(?:[^>"']|"[^"]*"|'[^']*')*>/.exec(match[0])?.[0] ?? ''
+      : match[0];
+    if (!tag) continue;
+    for (const name of ['src', 'href', 'poster']) {
+      const attr = findAttribute(tag, name);
+      if (attr) references.push(attr.value);
     }
-  }
-  for (const match of html.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) {
-    references.push(match[1] ?? match[2] ?? match[3] ?? '');
+    const srcset = findAttribute(tag, 'srcset');
+    if (srcset) references.push(...srcsetUrls(srcset.value));
+    const style = findAttribute(tag, 'style');
+    if (style) references.push(...cssReferences(style.value));
   }
   const paths = new Set<string>();
   for (const reference of references) {
     const href = reference.trim();
-    if (!href || href.startsWith('#') || href.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
-    const path = linkPath(href, page);
+    if (!href || href.startsWith('#') || href.startsWith('//')) continue;
+    const base = page.path.slice(0, page.path.lastIndexOf('/'));
+    let path: string | undefined;
+    if (/^file:\/\//i.test(href)) path = filePathFromHref(href, base);
+    else if (/^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
+    else path = linkPath(href, page);
     if (path && path !== page.path) paths.add(path);
   }
   return [...paths].sort();
+}
+
+const commandAssetTypes: Record<string, string> = {
+  css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', json: 'application/json',
+  txt: 'text/plain', html: 'text/html', htm: 'text/html',
+  woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf',
+  mp4: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg',
+};
+
+async function replaceAsync<Match extends RegExpMatchArray>(source: string, pattern: RegExp, replace: (match: Match) => Promise<string> | string) {
+  let output = '';
+  let last = 0;
+  for (const match of source.matchAll(pattern)) {
+    if (match.index === undefined) continue;
+    output += source.slice(last, match.index);
+    output += await replace(match as Match);
+    last = match.index + match[0].length;
+  }
+  return output + source.slice(last);
+}
+
+async function readAssetUrl(file: FileClick, path: string, signal: AbortSignal) {
+  const pieces = await readPieces({ ...file, path }, signal);
+  const mime = imageMime(path) ?? commandAssetTypes[path.split('.').pop()?.toLowerCase() ?? ''] ?? 'application/octet-stream';
+  return piecesDataUrl(pieces, mime);
+}
+
+async function rewriteCssUrls(css: string, file: FileClick, baseDir: string, signal: AbortSignal, quote = '"') {
+  return replaceAsync(css, /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, async (match) => {
+    const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (!/^file:\/\//i.test(raw)) return match[0];
+    const path = filePathFromHref(raw, baseDir);
+    if (!path) return match[0];
+    return `url(${quote}${await readAssetUrl(file, path, signal)}${quote})`;
+  });
+}
+
+const escapeInlineScript = (script: string) => script
+  .replace(/<\/script/gi, (match) => `<\\${match.slice(1)}`)
+  .replace(/<!--/g, () => '<\\x21--');
+
+async function rewriteHtmlFiles(html: string, file: PreviewFile, signal: AbortSignal) {
+  const cwd = file.command?.cwd ?? '/';
+  const deferred: { attrs: string; script: string }[] = [];
+  const tokens = /<!--[\s\S]*?-->|<(script|style)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/\1>|<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+  const rewritten = await replaceAsync(html, tokens, async (match) => {
+    const raw = match[0];
+    if (raw.startsWith('<!--')) return raw;
+    if (match[1]) {
+      const tagName = match[1];
+      const openTag = `<${tagName}${match[2]}>`;
+      if (tagName.toLowerCase() === 'style') {
+        const css = await rewriteCssUrls(match[3] ?? '', file, cwd, signal);
+        return `<${tagName}${match[2]}>${css}</${tagName}>`;
+      }
+      if ((match[3] ?? '').trim() !== '') return raw;
+      const src = findAttribute(openTag, 'src');
+      const value = src?.value ?? '';
+      if (!/^file:\/\//i.test(value)) return raw;
+      const path = filePathFromHref(value, cwd);
+      if (!path) return raw;
+      const script = await readContent({ ...file, path }, signal);
+      const nameEnd = /^<[a-zA-Z][^\s/>]*/.exec(openTag)?.[0].length ?? openTag.length - 1;
+      const end = openTag.endsWith('/>') ? openTag.length - 2 : openTag.length - 1;
+      const rawAttrs = `${openTag.slice(nameEnd, src!.start)}${openTag.slice(src!.end, end)}`;
+      if (findAttribute(openTag, 'defer')) {
+        deferred.push({ attrs: rawAttrs, script });
+        return '';
+      }
+      return `<script${rawAttrs}>${escapeInlineScript(script)}</script>`;
+    }
+    const tag = raw;
+    if (/^<link\b/i.test(tag)) {
+      const relValue = findAttribute(tag, 'rel')?.value ?? '';
+      if (/\bstylesheet\b/i.test(relValue)) {
+        const value = findAttribute(tag, 'href')?.value ?? '';
+        if (/^file:\/\//i.test(value)) {
+          const path = filePathFromHref(value, cwd);
+          if (path) {
+            const css = await readContent({ ...file, path }, signal);
+            const inactive = /\balternate\b/i.test(relValue) || Boolean(findAttribute(tag, 'disabled'));
+            const media = findAttribute(tag, 'media')?.raw.trim();
+            const mediaAttr = inactive ? 'media="not all"' : media;
+            const cssOutput = (await rewriteCssUrls(css, file, cwd, signal)).replace(/<\/style/gi, (match) => `<\\${match.slice(1)}`);
+            return `<style${mediaAttr ? ` ${mediaAttr}` : ''}>${cssOutput}</style>`;
+          }
+        }
+      }
+    }
+    const link = /^<(?:a|area)\b/i.test(tag);
+    return rewriteTagAttributes(tag, async (attr) => {
+      if (!link && /^(?:src|poster|href)$/i.test(attr.name) && /^file:\/\//i.test(attr.value)) {
+        const path = filePathFromHref(attr.value, cwd);
+        if (!path) return undefined;
+        const data = await readAssetUrl(file, path, signal);
+        return `${attr.space}${attr.rawName}${attr.equals}${attr.quote}${data}${attr.quote}`;
+      }
+      if (attr.name === 'style' && attr.equals) {
+        const quote = attr.quote || '"';
+        const css = await rewriteCssUrls(attr.value, file, cwd, signal, quote === '"' ? "'" : '"');
+        return `${attr.space}${attr.rawName}${attr.equals}${quote}${css}${quote}`;
+      }
+      return undefined;
+    });
+  });
+  if (deferred.length === 0) return rewritten;
+  const scripts = deferred.map(({ attrs, script }) => `<script${attrs}>${escapeInlineScript(script)}</script>`).join('');
+  const bodyTokens = /<!--[\s\S]*?-->|<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1>|<\/body\s*>/gi;
+  let bodyAt = -1;
+  for (const match of rewritten.matchAll(bodyTokens)) {
+    if (/^<\/body\b/i.test(match[0])) bodyAt = match.index ?? bodyAt;
+  }
+  if (bodyAt < 0) return `${rewritten}${scripts}`;
+  return `${rewritten.slice(0, bodyAt)}${scripts}${rewritten.slice(bodyAt)}`;
+}
+
+async function rewriteMarkdownFiles(markdown: string, file: PreviewFile, signal: AbortSignal) {
+  const cwd = file.command?.cwd ?? '/';
+  const rewriteInline = (text: string) => replaceAsync(text, /(`+)([\s\S]*?)\1|(!\[[^\]]*\]\(\s*)(?:<(file:\/\/[^>]+)>|(file:\/\/[^)\s]+))((?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\))/gi, async (match) => {
+    if (match[1]) return match[0];
+    const href = match[4] ?? match[5] ?? '';
+    const path = filePathFromHref(href, cwd);
+    if (!path) return match[0];
+    const data = await readAssetUrl(file, path, signal);
+    return `${match[3]}${match[4] !== undefined ? `<${data}>` : data}${match[6]}`;
+  });
+  let fence = '';
+  let fenceSize = 0;
+  let pending = '';
+  const parts: string[] = [];
+  for (const line of markdown.split(/(?<=\n)/)) {
+    const marker = /^[ \t]*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (!fence) {
+      if (marker) {
+        parts.push(await rewriteInline(pending));
+        pending = '';
+        parts.push(line);
+        fence = marker[0]!;
+        fenceSize = marker.length;
+      } else {
+        pending += line;
+      }
+    } else {
+      parts.push(line);
+      if (marker && marker[0] === fence && marker.length >= fenceSize) {
+        fence = '';
+        fenceSize = 0;
+      }
+    }
+  }
+  parts.push(await rewriteInline(pending));
+  return parts.join('');
+}
+
+async function prepareCommandOutput(stdout: string, file: PreviewFile, signal: AbortSignal) {
+  const lines = stdout.split(/\r?\n/);
+  let end = 0;
+  while (end < lines.length && /^[A-Za-z][A-Za-z0-9-]*:\s*/.test(lines[end])) end += 1;
+  let type = '';
+  let body = stdout;
+  if (end > 0) {
+    const headers = new Map<string, string>();
+    for (let index = 0; index < end; index += 1) {
+      const colon = lines[index].indexOf(':');
+      headers.set(lines[index].slice(0, colon).trim().toLowerCase(), lines[index].slice(colon + 1).trim());
+    }
+    const contentType = (headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (end === lines.length) {
+      if (contentType) {
+        type = contentType;
+        body = '';
+      }
+    } else if (lines[end] === '') {
+      type = contentType;
+      body = lines.slice(end + 1).join('\n');
+    } else if (contentType) {
+      type = contentType;
+      body = lines.slice(end).join('\n');
+    }
+  }
+  if (type === 'text/markdown' || type === 'text/x-markdown') {
+    return { content: await rewriteMarkdownFiles(body, file, signal), kind: 'markdown' as Kind };
+  }
+  if (type === 'text/plain') return { content: body, kind: 'text' as Kind };
+  return { content: await rewriteHtmlFiles(body, file, signal), kind: 'html' as Kind };
+}
+
+async function workspaceCwd(tab: Tab) {
+  try {
+    return await context.ui.request<string>('workspace-cwd', { workspaceId: tab.key || activeWorkspaceId });
+  } catch (error) {
+    context.notify.error((error as Error).message);
+    return undefined;
+  }
+}
+
+async function commandTarget(tab: Tab, href: string) {
+  const source = tab.visit?.file;
+  const machine = source?.machine ?? activeMachine;
+  if (!machine) {
+    context.notify.error('没有可用的工作区');
+    return undefined;
+  }
+  const cwd = source?.command?.cwd ?? await workspaceCwd(tab);
+  if (!cwd) return undefined;
+  const after = href.slice('cmd://'.length).split('#')[0];
+  const at = after.indexOf('?');
+  const rawPath = at >= 0 ? after.slice(0, at) : after;
+  const query = at >= 0 ? after.slice(at + 1) : '';
+  if (!rawPath) {
+    context.notify.error('命令路径为空');
+    return undefined;
+  }
+  const target: PreviewFile = {
+    type: 'file', machine, path: resolveInDirectory(cwd, decodePath(rawPath)), command: { query, href, cwd },
+  };
+  return target;
+}
+
+async function submitAddress(tab: Tab, value: string) {
+  const text = value.trim();
+  if (!text) return;
+  const source = tab.visit;
+  if (/^cmd:\/\//i.test(text)) {
+    const target = await commandTarget(tab, text);
+    if (target && tab.visit === source) navigate(tab, target);
+    return;
+  }
+  const page = source?.file;
+  const machine = page?.machine ?? activeMachine;
+  if (!machine) {
+    context.notify.error('没有可用的工作区');
+    return;
+  }
+  let path: string | undefined;
+  if (/^file:\/\//i.test(text)) {
+    const base = page?.command?.cwd ?? await workspaceCwd(tab);
+    if (!base) return;
+    path = filePathFromHref(text, base);
+  } else {
+    const named = text.split(/[?#]/)[0];
+    if (!named) return;
+    const written = decodePath(named);
+    if (written.startsWith('/')) path = resolveInDirectory('/', written);
+    else if (page && !page.command) path = resolveInDirectory(page.path.slice(0, page.path.lastIndexOf('/')), written);
+    else {
+      const cwd = page?.command?.cwd ?? await workspaceCwd(tab);
+      if (!cwd) return;
+      path = resolveInDirectory(cwd, written);
+    }
+  }
+  if (tab.visit !== source) return;
+  if (!path) {
+    context.notify.error('路径为空');
+    return;
+  }
+  navigate(tab, { type: 'file', machine, path });
 }
 
 const follow = async (tab: Tab, href: string) => {
@@ -220,10 +605,23 @@ const follow = async (tab: Tab, href: string) => {
     void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
     return;
   }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return;
-  const path = linkPath(href, page);
-  if (!path) return;
-  const file: FileClick = { type: 'file', machine: page.machine, path };
+  if (/^cmd:\/\//i.test(href)) {
+    const target = await commandTarget(tab, href);
+    if (target && tab.visit === source) navigate(tab, target);
+    return;
+  }
+  let path: string | undefined;
+  if (/^file:\/\//i.test(href)) {
+    const base = page.command?.cwd ?? await workspaceCwd(tab);
+    if (!base || tab.visit !== source) return;
+    path = filePathFromHref(href, base);
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(href) || page.command) {
+    return;
+  } else {
+    path = linkPath(href, page);
+  }
+  if (!path || tab.visit !== source) return;
+  const file: PreviewFile = { type: 'file', machine: page.machine, path };
   if (kindOf(path) !== 'other') {
     navigate(tab, file);
     return;
@@ -257,11 +655,15 @@ export function open(scope: UiContext, record?: TabRecord) {
   tabs.set(key, view);
   scope.host.tabs({ ...identity, workspaceId, mount(container) {
     const root = createRoot(container);
-    view.paint = () => root.render(<Page shown={{ file: view.visit?.file, ...view.visit?.result, revision: view.visit?.revision }}
-      back={view.index > 0 ? () => step(view, -1) : undefined}
-      forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
-      reload={view.visit?.holder ? () => reload(view) : undefined}
-      follow={(href) => void follow(view, href)} />);
+    view.paint = () => {
+      const file = view.visit?.file;
+      root.render(<Page shown={{ file, ...view.visit?.result, revision: view.visit?.revision, address: file?.command?.href ?? file?.path }}
+        back={view.index > 0 ? () => step(view, -1) : undefined}
+        forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
+        reload={view.visit?.holder ? () => reload(view) : undefined}
+        follow={(href) => void follow(view, href)}
+        navigate={(value) => void submitAddress(view, value)} />);
+    };
     view.paint();
     const sent = waiting.get(view.key);
     if (sent) {
@@ -276,13 +678,18 @@ export function open(scope: UiContext, record?: TabRecord) {
   } });
 }
 
-function Header({ file, back, forward, reload, children }: {
+function Header({ file, address, onNavigate, back, forward, reload, children }: {
   file?: FileClick;
+  address?: string;
+  onNavigate?: (value: string) => void;
   back?: () => void;
   forward?: () => void;
   reload?: () => void;
   children?: ReactNode;
 }) {
+  const current = address ?? file?.path ?? '';
+  const [draft, setDraft] = useState(current);
+  useEffect(() => { setDraft(current); }, [current]);
   return <header className="preview-head">
     <button className="preview-icon" aria-label="后退" title="后退" disabled={!back} onClick={back}>
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3 2 8l5 5 M2 8h12" /></svg>
@@ -293,15 +700,29 @@ function Header({ file, back, forward, reload, children }: {
     <button className="preview-icon" aria-label="刷新" title="刷新" disabled={!reload} onClick={reload}>
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.54 M13 2.5v3h-3" /></svg>
     </button>
-    <input className="preview-path" aria-label="路径" title={file?.path ?? ''} value={file?.path ?? ''} readOnly />
+    <input className="preview-path" aria-label="路径" title={current} value={draft} placeholder="输入路径或 cmd://…"
+      onChange={(event) => setDraft(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          onNavigate?.(draft);
+        } else if (event.key === 'Escape') {
+          setDraft(current);
+          event.currentTarget.blur();
+        }
+      }}
+      onBlur={() => setDraft(current)} />
     {children}
   </header>;
 }
 
-function CsvPreview({ file, content, failed, back, forward, reload }: {
+function CsvPreview({ file, content, failed, address, onNavigate, back, forward, reload }: {
   file: FileClick;
   content?: string;
   failed?: boolean;
+  address?: string;
+  onNavigate?: (value: string) => void;
   back?: () => void;
   forward?: () => void;
   reload?: () => void;
@@ -313,7 +734,7 @@ function CsvPreview({ file, content, failed, back, forward, reload }: {
     setSearch('');
   };
   return <>
-    <Header file={file} back={back} forward={forward} reload={reload}>
+    <Header file={file} address={address} onNavigate={onNavigate} back={back} forward={forward} reload={reload}>
       {searchOpen && <input className="preview-search" aria-label="全局搜索" placeholder="搜索全部列…" autoFocus value={search}
         onChange={(event) => setSearch(event.target.value)}
         onKeyDown={(event) => {
@@ -333,26 +754,30 @@ function CsvPreview({ file, content, failed, back, forward, reload }: {
 
 type LinkClick = (href: string) => void;
 
-function Page({ shown, back, forward, reload, follow }: {
+function Page({ shown, back, forward, reload, follow, navigate }: {
   shown: Shown;
   back?: () => void;
   forward?: () => void;
   reload?: () => void;
   follow: LinkClick;
+  navigate: (value: string) => void;
 }) {
   const file = shown.file;
-  const kind = file && kindOf(file.path);
+  const kind = shown.kind ?? (file?.command ? 'html' : file && kindOf(file.path));
+  const address = shown.address ?? file?.path;
   return <section className="preview" aria-label={identity.title} style={{ fontFamily: font.family, fontSize: font.size }}>
     {kind === 'csv' && file
-      ? <CsvPreview key={`${machineKey(file.machine)}:${file.path}`} file={file} content={shown.content} failed={shown.failed} back={back} forward={forward} reload={reload} />
+      ? <CsvPreview key={`${machineKey(file.machine)}:${file.command?.href ?? file.path}`} file={file} content={shown.content} failed={shown.failed}
+          address={address} onNavigate={navigate} back={back} forward={forward} reload={reload} />
       : <>
-        <Header file={file} back={back} forward={forward} reload={reload} />
+        <Header file={file} address={address} onNavigate={navigate} back={back} forward={forward} reload={reload} />
         {!file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
           : kind === 'other' ? <div className="preview-message">{noPreview}</div>
           : shown.content === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
           : kind === 'image' ? <div className="preview-image"><ImagePage src={shown.content} alt={file.path} /></div>
+          : kind === 'text' ? <pre className="preview-text">{shown.content}</pre>
           : kind === 'markdown' ? <MarkdownPage text={shown.content} onLink={follow} />
-          : <HtmlFrame text={shown.content} version={shown.revision ?? 0} />}
+          : <HtmlFrame text={shown.content} version={shown.revision ?? 0} onLink={follow} />}
       </>}
   </section>;
 }
@@ -1754,12 +2179,19 @@ function ImagePage({ src, alt }: { src: string; alt: string }) {
 }
 
 // A page of Markdown fills the tab from its left edge, and the divider on the page's right narrows it when moved. A link
-// in it asks the tab where it goes; the click itself takes nothing anywhere.
+// in it asks the tab where it goes; fragment links stay in the page, and other clicks do nothing here.
 function MarkdownPage({ text, onLink }: { text: string; onLink: LinkClick }) {
   return <ResizablePage pageClassName="preview-markdown" pageTag="article">
-    <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ a: ({ href, children }) => <a href={href} onClick={(event) => {
+    <Markdown remarkPlugins={[remarkGfm]} skipHtml
+      urlTransform={(url) => /^(?:(?:cmd|file):\/\/|data:image\/)/i.test(url) ? url : defaultUrlTransform(url)}
+      components={{ a: ({ href, children }) => <a href={href} onClick={(event) => {
+      if (!href) {
+        event.preventDefault();
+        return;
+      }
+      if (href.startsWith('#')) return;
       event.preventDefault();
-      if (href) onLink(href);
+      onLink(href);
     }}>{children}</a> }}>{text}</Markdown>
   </ResizablePage>;
 }
@@ -1769,22 +2201,29 @@ const scrollMessage = '__wangcaiPreviewScroll';
 const updateMessage = '__wangcaiPreviewUpdate';
 const readyMessage = '__wangcaiPreviewReady';
 const openMessage = '__wangcaiPreviewOpen';
+const clickMessage = '__wangcaiPreviewClick';
 // Core's preview shell handles links on a freshly loaded document, but an in-place update replaces its listener.
-const linkTracker = `window.addEventListener('click', (click) => {
+const linkTracker = (token: string, external: boolean) => `window.addEventListener('click', (click) => {
+    if (!click.isTrusted) return;
     const node = click.composedPath().find((item) => item && /^(a|area)$/i.test(item.tagName ?? ''));
     if (!node) return;
     const href = (node.getAttribute('href') ?? node.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '').trim();
     if (href.startsWith('#')) return;
     click.preventDefault();
+    if (/^(?:cmd|file):\\/\\//i.test(href)) {
+      window.parent.postMessage({ ${JSON.stringify(openMessage)}: href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
+      return;
+    }
+    if (!external) return;
     let address;
     try { address = new URL(href, document.baseURI); } catch { return; }
     if (address.protocol === 'http:' || address.protocol === 'https:') {
-      window.parent.postMessage({ ${JSON.stringify(openMessage)}: address.href }, '*');
+      window.parent.postMessage({ ${JSON.stringify(openMessage)}: address.href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
     }
   }, true);`;
 // Reports the page's scroll position, keeps the preview shell's base font, and replaces the same frame's document when
 // the watched file changes.
-const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script>(() => {
+const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '', external = true) => `<script>(() => {
   const base = () => document.querySelector('style[data-wangcai-base]')
     ?? (document.head?.firstElementChild?.tagName === 'STYLE' ? document.head.firstElementChild : null);
   const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY } }, '*');
@@ -1796,7 +2235,7 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
     clearTimeout(idle.get(target));
     idle.set(target, setTimeout(() => target.removeAttribute('data-scrolling'), 5000));
   }, { capture: true, passive: true });
-  ${followLinks ? linkTracker : ''}
+  ${followLinks ? linkTracker(token, external) : ''}
   window.addEventListener('message', (event) => {
     const next = event.source === window.parent && event.data && event.data[${JSON.stringify(updateMessage)}];
     if (!next) return;
@@ -1823,8 +2262,9 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean) => `<script
 
 // The document asks for its content once, when it loads; the listener goes in before the frame loads, which is when
 // the document asks for what to show.
-function HtmlFrame({ text, version }: { text: string; version: number }) {
+function HtmlFrame({ text, version, onLink }: { text: string; version: number; onLink: LinkClick }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const token = useRef(crypto.randomUUID());
   const scroll = useRef<ScrollPosition>({ x: 0, y: 0 });
   const latest = useRef(text);
   const latestVersion = useRef(version);
@@ -1861,7 +2301,7 @@ function HtmlFrame({ text, version }: { text: string; version: number }) {
     sentVersion.current = nextVersion;
     ready.current = false;
     arm();
-    target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true) }, '*');
+    target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true, token.current) }, '*');
   };
 
   useLayoutEffect(() => {
@@ -1890,7 +2330,7 @@ function HtmlFrame({ text, version }: { text: string; version: number }) {
         sent.current = next;
         sentVersion.current = latestVersion.current;
         arm();
-        target.postMessage(next + pageTracker(scroll.current, false), '*');
+        target.postMessage(next + pageTracker(scroll.current, true, token.current, false), '*');
         return;
       }
       if (event.data?.[readyMessage]) {
@@ -1902,8 +2342,13 @@ function HtmlFrame({ text, version }: { text: string; version: number }) {
         return;
       }
       const href = event.data?.[openMessage];
-      if (typeof href === 'string' && /^https?:/i.test(href)) {
+      const clicked = event.data?.[clickMessage] === token.current && navigator.userActivation.isActive;
+      if (typeof href === 'string' && clicked && /^https?:/i.test(href)) {
         void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
+        return;
+      }
+      if (typeof href === 'string' && clicked && /^(?:cmd|file):\/\//i.test(href)) {
+        onLink(href);
         return;
       }
       const at = event.data?.[scrollMessage] as ScrollPosition | undefined;
@@ -1924,6 +2369,7 @@ export function mount(_container: HTMLElement, ui: UiContext) {
   preview = ui.host.preview;
   const offWorkspace = ui.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => {
     activeWorkspaceId = value?.workspaceId;
+    activeMachine = value?.machine;
     const key = activeWorkspaceId ?? '';
     const unassigned = tabs.get('');
     if (activeWorkspaceId !== undefined && unassigned) {
@@ -1941,7 +2387,10 @@ export function mount(_container: HTMLElement, ui: UiContext) {
   const offChanged = ui.ui.subscribe<string>('changed', (holder) => {
     for (const tab of tabs.values()) {
       const current = tab.visit;
-      if (current?.holder === holder) { scheduleRefresh(tab, current, kindOf(current.file.path) === 'html'); break; }
+      if (current?.holder === holder) {
+        scheduleRefresh(tab, current, Boolean(current.file.command) || kindOf(current.file.path) === 'html');
+        break;
+      }
     }
   });
   const offStatusQuery = ui.ui.subscribe<{ nonce?: unknown; workspaceId?: unknown }>('status-query', ({ nonce, workspaceId } = {}) => {

@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { chmodSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { until, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
 
@@ -103,6 +103,88 @@ test('a previewed page is rendered, and a file it cannot read says so', { timeou
   // A file with nothing to show keeps the tab readable rather than drawing nonsense.
   await send(page, { type: 'file', machine, path: binary });
   await panel(page).locator('.preview-message').filter({ hasText: '这种文件没有预览' }).waitFor();
+  assert.deepEqual(errors, []);
+}));
+
+test('the address bar runs cmd:// files and follows cmd:// and file:// links', { timeout: 180000 }, () => withWindow('wangcai-preview-cmd', lists, async ({ home, page, errors }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  const gen = join(scripts, 'gen.sh');
+  writeFileSync(gen, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    'printf \'<h1>Command %s</h1><img src="file://pic.png"><a href="cmd://scripts/other.sh?x=2">other</a><a href="file://notes.md">notes</a>\' "$QUERY_STRING"',
+    '',
+  ].join('\n'));
+  chmodSync(gen, 0o755);
+  const other = join(scripts, 'other.sh');
+  writeFileSync(other, '#!/bin/sh\nprintf \'<h1>Other result</h1><p id="script">%s</p>\' "$SCRIPT_NAME"\n');
+  chmodSync(other, 0o755);
+  const markdown = join(scripts, 'markdown.sh');
+  writeFileSync(markdown, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/markdown; charset=utf-8\\n\\n'",
+    "printf '# Markdown result\\n\\n![pic](file://pic.png)\\n'",
+    '',
+  ].join('\n'));
+  chmodSync(markdown, 0o755);
+  const text = join(scripts, 'text.sh');
+  writeFileSync(text, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/plain; charset=utf-8\\n\\n'",
+    "printf 'Plain result\\n'",
+    '',
+  ].join('\n'));
+  chmodSync(text, 0o755);
+  const failing = join(scripts, 'fail.sh');
+  writeFileSync(failing, '#!/bin/sh\necho boom >&2\nexit 2\n');
+  chmodSync(failing, 0o755);
+  writeFileSync(join(home, 'pic.png'), png);
+  writeFileSync(join(home, 'notes.md'), '# Notes\n\n[Run other](cmd://scripts/other.sh?from=md)\n');
+  await openPreview(page);
+  const address = panel(page).locator('.preview-path');
+  await address.fill('cmd://scripts/gen.sh?abc=def&x=1');
+  await address.press('Enter');
+  let frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Command abc=def&x=1' }).waitFor();
+  assert.equal(await address.inputValue(), 'cmd://scripts/gen.sh?abc=def&x=1');
+  await until(async () => (await frame.locator('img').evaluate((element) => element.naturalWidth)) === 1);
+  await frame.getByRole('link', { name: 'other' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
+  assert.equal(await frame.locator('#script').innerText(), '/scripts/other.sh');
+  await until(async () => (await address.inputValue()) === 'cmd://scripts/other.sh?x=2');
+  await panel(page).getByRole('button', { name: '后退' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Command abc=def&x=1' }).waitFor();
+  await frame.getByRole('link', { name: 'notes' }).click();
+  await panel(page).getByRole('heading', { name: 'Notes' }).waitFor();
+  await until(async () => (await address.inputValue()) === join(home, 'notes.md'));
+  await panel(page).getByRole('link', { name: 'Run other' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cmd://scripts/other.sh?from=md');
+  await panel(page).getByRole('button', { name: '后退' }).click();
+  await panel(page).getByRole('heading', { name: 'Notes' }).waitFor();
+  await address.fill('cmd://scripts/other.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
+  await address.fill('notes.md');
+  await address.press('Enter');
+  await panel(page).getByRole('heading', { name: 'Notes' }).waitFor();
+  await address.fill('cmd://scripts/markdown.sh');
+  await address.press('Enter');
+  await panel(page).getByRole('heading', { name: 'Markdown result' }).waitFor();
+  await until(async () => (await panel(page).locator('.preview-markdown img').evaluate((element) => element.naturalWidth)) === 1);
+  await address.fill('cmd://scripts/text.sh');
+  await address.press('Enter');
+  const plain = panel(page).locator('.preview-text');
+  await plain.filter({ hasText: 'Plain result' }).waitFor();
+  assert.equal((await plain.innerText()).trim(), 'Plain result');
+  await address.fill('cmd://scripts/fail.sh');
+  await address.press('Enter');
+  await page.locator('.notification.error .notification-text').filter({ hasText: 'boom' }).waitFor();
   assert.deepEqual(errors, []);
 }));
 

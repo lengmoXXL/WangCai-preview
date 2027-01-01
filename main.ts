@@ -1,4 +1,5 @@
-import type { MachineConnection } from '@lengmoxxl/sdk';
+import { posix } from 'node:path';
+import { workspaceAlias, type MachineConnection } from '@lengmoxxl/sdk';
 import type { MainContext } from '@lengmoxxl/sdk/channel';
 import { machineKey, pieceSize, type FileClick } from './shared';
 
@@ -109,6 +110,30 @@ export function activate(context: MainContext) {
   const offStat = context.ui.handle('stat', ({ machine, path }: { machine: FileClick['machine']; path: string }) =>
     withConnection(machine, async (connection) => (await connection.fs.stat(path))?.isDirectory ?? null));
 
+  const offWorkspaceCwd = context.ui.handle('workspace-cwd', ({ workspaceId }: { workspaceId?: string }) =>
+    context.request<string>(workspaceAlias, 'cwd', { workspaceId }));
+
+  const offRun = context.ui.handle('run', ({ machine, path, query, cwd }: { machine: FileClick['machine']; path: string; query: string; cwd: string }) =>
+    withConnection(machine, async (connection) => {
+      const name = posix.relative(cwd, path);
+      const script = name && !name.startsWith('..') ? name : path.split('/').pop() ?? '';
+      const result = await connection.subprocess.exec(path, [], {
+        cwd,
+        env: {
+          GATEWAY_INTERFACE: 'CGI/1.1',
+          REQUEST_METHOD: 'GET',
+          QUERY_STRING: query,
+          SERVER_PROTOCOL: 'HTTP/1.1',
+          SCRIPT_NAME: `/${script}`,
+        },
+      });
+      return {
+        code: result.code,
+        stdout: Buffer.from(result.stdout).toString('utf8'),
+        stderr: Buffer.from(result.stderr).toString('utf8'),
+      };
+    }));
+
   let statusAsk = 0;
   const statusWaiters = new Map<number, { resolve: (file: FileClick | undefined) => void; timer: ReturnType<typeof setTimeout> }>();
   const offStatusReply = context.ui.handle('status-reply', ({ nonce, file }: { nonce?: unknown; file?: unknown }) => {
@@ -134,6 +159,8 @@ export function activate(context: MainContext) {
     offCopy();
     offPaste();
     offStat();
+    offWorkspaceCwd();
+    offRun();
     offStatusReply();
     offStatus();
     for (const pending of statusWaiters.values()) { clearTimeout(pending.timer); pending.resolve(undefined); }
