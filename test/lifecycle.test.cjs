@@ -16,7 +16,7 @@ const quiet = async (watch) => { watch.change(); await new Promise(resolve => se
 
 const preview = (t, { watchReady } = {}) => {
   const handlers = new Map(), global = new Map(), windowTopics = new Map(), topics = new Map(), tabs = new Map();
-  const reads = [], watches = [], stats = [], notices = [], clicks = [];
+  const reads = [], watches = [], notices = [], clicks = [];
   const main = activate({
     ui: {
       handle(name, fn) { handlers.set(name, fn); return () => handlers.delete(name); },
@@ -32,11 +32,6 @@ const preview = (t, { watchReady } = {}) => {
             watches.push(watch);
             await watchReady;
             return () => { watch.closed = true; };
-          },
-          async stat(path) {
-            const response = Promise.withResolvers();
-            stats.push({ path, response });
-            return response.promise;
           },
         },
         subprocess: { async exec(_name, [from]) {
@@ -82,7 +77,7 @@ const preview = (t, { watchReady } = {}) => {
     await main();
   });
   return {
-    reads, watches, stats, notices, clicks,
+    reads, watches, notices, clicks,
     open(workspaceId) {
       global.get('workspace:active')({ workspaceId });
       module.exports.open(context);
@@ -147,7 +142,7 @@ test('a watch is scoped to the file and tab that requested it', async (t) => {
   assert.ok(app.reads.slice(4).every(read => read.machine.host === 'two'));
 });
 
-test('closing a preview releases a watch still connecting and discards a pending link lookup', async (t) => {
+test('closing a preview releases a watch still connecting and publishes a link as file content', async (t) => {
   const watch = Promise.withResolvers();
   const app = preview(t, { watchReady: watch.promise });
   const tab = app.open('workspace');
@@ -157,13 +152,11 @@ test('closing a preview releases a watch still connecting and discards a pending
   await settled();
   tab.props.follow('folder/');
   await settled();
-  assert.equal(app.stats[0].path, '/folder');
+  assert.deepEqual(app.clicks, [{ type: 'file', machine: { id: 'remote', host: 'one' }, path: '/folder' }]);
   tab.close();
   app.watches[0].change();
   watch.resolve();
-  app.stats[0].response.resolve({ isDirectory: true });
   await settled();
-  assert.deepEqual(app.clicks, []);
   assert.equal(app.reads.length, 1);
   assert.equal(app.watches[0].closed, true);
   assert.equal(app.watches[0].connection.disconnects, 1);

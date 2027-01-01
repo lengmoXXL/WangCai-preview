@@ -1,6 +1,15 @@
 import type { FileClick } from '@lengmoxxl/sdk';
 export type { FileClick } from '@lengmoxxl/sdk';
 
+// A content link click published on the window `onclick` bus; its type is the link's scheme.
+export interface UriClick {
+  type: 'cgi';
+  uri: string;
+  machine: FileClick['machine'];
+  workspaceId?: string;
+  cwd?: string;
+}
+
 // The font the text of a previewed file is drawn in, which main.ts declares the schema for.
 export type Font = { family: string; size: number };
 

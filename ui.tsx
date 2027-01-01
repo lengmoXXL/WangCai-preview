@@ -6,7 +6,7 @@ import { columnFilteringFeature, createColumnHelper, createFilteredRowModel, tab
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { parseCsv, parseTsv, serializeCsv, type CsvDocument } from './csv';
-import { imageMime, kindOf, machineKey, noPreview, pieceSize, type FileClick, type Font, type Kind } from './shared';
+import { imageMime, kindOf, machineKey, noPreview, pieceSize, type FileClick, type Font, type Kind, type UriClick } from './shared';
 import './style.css';
 
 let preview: { url: string; message: string };
@@ -15,8 +15,8 @@ let activeWorkspaceId: string | undefined;
 let activeMachine: WorkspaceActive['machine'] | undefined;
 let context: UiContext;
 
-type CmdSource = { query: string; href: string; cwd: string };
-type PreviewFile = FileClick & { command?: CmdSource };
+type CgiSource = { query: string; href: string; cwd: string };
+type PreviewFile = FileClick & { command?: CgiSource };
 type Display = { file: PreviewFile; content: string; kind: Kind; revision?: number };
 type Shown = { file?: PreviewFile; address?: string; content?: string; kind?: Kind; failed?: boolean; loading?: boolean; revision?: number; retained?: Display };
 type VisitState = {
@@ -567,7 +567,7 @@ async function commandTarget(tab: Tab, href: string, knownCwd?: string) {
   }
   const cwd = source?.command?.cwd ?? knownCwd ?? await workspaceCwd(tab);
   if (!cwd) return undefined;
-  const after = href.slice('cmd://'.length).split('#')[0];
+  const after = href.slice('cgi://'.length).split('#')[0];
   const at = after.indexOf('?');
   const rawPath = at >= 0 ? after.slice(0, at) : after;
   const query = at >= 0 ? after.slice(at + 1) : '';
@@ -585,7 +585,7 @@ async function submitAddress(tab: Tab, value: string) {
   const text = value.trim();
   if (!text) return;
   const source = tab.visit;
-  if (/^cmd:\/\//i.test(text)) {
+  if (/^cgi:\/\//i.test(text)) {
     const target = await commandTarget(tab, text);
     if (target && tab.visit === source) navigate(tab, target);
     return;
@@ -629,7 +629,7 @@ async function runCgi(tab: Tab) {
   if (!cwd || tab.visit !== source) return;
   const base = cwd.replace(/\/$/, '');
   const relative = page.path.startsWith(`${base}/`) ? page.path.slice(base.length + 1) : page.path;
-  const href = `cmd://${relative.split('/').map(encodeURIComponent).join('/')}`;
+  const href = `cgi://${relative.split('/').map(encodeURIComponent).join('/')}`;
   const target = await commandTarget(tab, href, cwd);
   if (target && tab.visit === source) navigate(tab, target);
 }
@@ -642,7 +642,7 @@ const follow = async (tab: Tab, href: string) => {
     void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
     return;
   }
-  if (/^cmd:\/\//i.test(href)) {
+  if (/^cgi:\/\//i.test(href)) {
     const target = await commandTarget(tab, href);
     if (target && tab.visit === source) navigate(tab, target);
     return;
@@ -663,20 +663,39 @@ const follow = async (tab: Tab, href: string) => {
     navigate(tab, file);
     return;
   }
-  // A name this view does not draw may be a directory, and the files view is the plugin that draws those.
-  const directory = await context.ui.request<boolean | null>('stat', { machine: page.machine, path }).catch((error: Error) => {
-    // If the type cannot be read, open it as a file; the files view can still resolve a directory from there.
-    context.log.warn(`Preview stat for ${path}: ${error.message}`);
-    return null;
-  });
-  // Revisiting the same path still invalidates a link from the previous visit.
-  if (tab.visit !== source) return;
-  void context.window.publish('onclick', { ...file, type: directory === true ? 'directory' : 'file' })
+  void context.window.publish('onclick', { ...file, type: 'file' })
     .catch((error: Error) => context.notify.error(error.message));
 };
 
 const receive = (file: FileClick) => {
   const key = activeWorkspaceId ?? '';
+  const tab = tabs.get(key);
+  if (tab) navigate(tab, file);
+  else waiting.set(key, file);
+  void context.window.publish('core:show-view', { plugin: identity.id })
+    .catch((error: Error) => context.notify.error(error.message));
+};
+
+// A content link with a CGI page names what it shows: the script and its query, in the workspace and directory the
+// terminal sat in. Another plugin's URI is not ours to answer.
+const receiveUri = async (click: UriClick) => {
+  if (typeof click.uri !== 'string') return;
+  const after = click.uri.slice('cgi://'.length).split('#')[0];
+  const at = after.indexOf('?');
+  const rawPath = at >= 0 ? after.slice(0, at) : after;
+  if (!rawPath) return;
+  const key = click.workspaceId || activeWorkspaceId || '';
+  let cwd = click.cwd;
+  if (!cwd) {
+    try { cwd = await context.ui.request<string>('workspace-cwd', { workspaceId: key || activeWorkspaceId }); }
+    catch (error) { context.notify.error((error as Error).message); return; }
+  }
+  const file: PreviewFile = {
+    type: 'file',
+    machine: click.machine,
+    path: resolveInDirectory(cwd, decodePath(rawPath)),
+    command: { query: at >= 0 ? after.slice(at + 1) : '', href: click.uri, cwd },
+  };
   const tab = tabs.get(key);
   if (tab) navigate(tab, file);
   else waiting.set(key, file);
@@ -745,7 +764,7 @@ function Header({ file, address, onNavigate, onRunCgi, back, forward, reload, ch
     <button className="preview-icon" aria-label="刷新" title="刷新" disabled={!reload} onClick={reload}>
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.54 M13 2.5v3h-3" /></svg>
     </button>
-    <input className="preview-path" aria-label="路径" title={current} value={draft} placeholder="输入路径或 cmd://…"
+    <input className="preview-path" aria-label="路径" title={current} value={draft} placeholder="输入路径或 cgi://…"
       onChange={(event) => setDraft(event.target.value)}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
@@ -2252,7 +2271,7 @@ function ImagePage({ src, alt }: { src: string; alt: string }) {
 function MarkdownPage({ text, onLink }: { text: string; onLink: LinkClick }) {
   return <ResizablePage pageClassName="preview-markdown" pageTag="article">
     <Markdown remarkPlugins={[remarkGfm]} skipHtml
-      urlTransform={(url) => /^(?:(?:cmd|file):\/\/|data:image\/)/i.test(url) ? url : defaultUrlTransform(url)}
+      urlTransform={(url) => /^(?:(?:cgi|file):\/\/|data:image\/)/i.test(url) ? url : defaultUrlTransform(url)}
       components={{ a: ({ href, children }) => <a href={href} onClick={(event) => {
       if (!href) {
         event.preventDefault();
@@ -2279,7 +2298,7 @@ const linkTracker = (token: string, external: boolean) => `window.addEventListen
     const href = (node.getAttribute('href') ?? node.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '').trim();
     if (href.startsWith('#')) return;
     click.preventDefault();
-    if (/^(?:cmd|file):\\/\\//i.test(href)) {
+    if (/^(?:cgi|file):\\/\\//i.test(href)) {
       window.parent.postMessage({ ${JSON.stringify(openMessage)}: href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
       return;
     }
@@ -2420,7 +2439,7 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
         void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
         return;
       }
-      if (typeof href === 'string' && clicked && /^(?:cmd|file):\/\//i.test(href)) {
+      if (typeof href === 'string' && clicked && /^(?:cgi|file):\/\//i.test(href)) {
         onLinkRef.current(href);
         return;
       }
@@ -2457,6 +2476,9 @@ export function mount(_container: HTMLElement, ui: UiContext) {
   void ui.global.publish('workspace:query', null)
     .catch((error: Error) => context.notify.error(error.message));
   const offOpen = ui.window.subscribe<FileClick>('preview:open', receive);
+  const offClick = ui.window.subscribe<UriClick | FileClick | { type?: string }>('onclick', (click) => {
+    if (click.type === 'cgi') void receiveUri(click as UriClick);
+  });
   const offChanged = ui.ui.subscribe<string>('changed', (holder) => {
     for (const tab of tabs.values()) {
       const current = tab.visit;
@@ -2477,5 +2499,5 @@ export function mount(_container: HTMLElement, ui: UiContext) {
       context.log.warn(`Preview status reply: ${error.message}`);
     });
   });
-  return () => { offWorkspace(); offOpen(); offChanged(); offStatusQuery(); waiting.clear(); };
+  return () => { offWorkspace(); offOpen(); offClick(); offChanged(); offStatusQuery(); waiting.clear(); };
 }

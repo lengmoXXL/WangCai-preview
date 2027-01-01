@@ -106,14 +106,14 @@ test('a previewed page is rendered, and a file it cannot read says so', { timeou
   assert.deepEqual(errors, []);
 }));
 
-test('the address bar runs cmd:// files and follows cmd:// and file:// links', { timeout: 180000 }, () => withWindow('wangcai-preview-cmd', lists, async ({ home, page, errors }) => {
+test('the address bar runs cgi:// files and follows cgi:// and file:// links', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi', lists, async ({ home, page, errors }) => {
   const scripts = join(home, 'scripts');
   mkdirSync(scripts);
   const gen = join(scripts, 'gen.sh');
   writeFileSync(gen, [
     '#!/bin/sh',
     "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
-    'printf \'<h1>Command %s</h1><img src="file://pic.png"><a href="cmd://scripts/other.sh?x=2">other</a><a href="file://notes.md">notes</a>\' "$QUERY_STRING"',
+    'printf \'<h1>Command %s</h1><img src="file://pic.png"><a href="cgi://scripts/other.sh?x=2">other</a><a href="file://notes.md">notes</a>\' "$QUERY_STRING"',
     '',
   ].join('\n'));
   chmodSync(gen, 0o755);
@@ -165,21 +165,21 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   ].join('\n'));
   chmodSync(flaky, 0o755);
   writeFileSync(join(home, 'pic.png'), png);
-  writeFileSync(join(home, 'notes.md'), '# Notes\n\n[Run other](cmd://scripts/other.sh?from=md)\n');
+  writeFileSync(join(home, 'notes.md'), '# Notes\n\n[Run other](cgi://scripts/other.sh?from=md)\n');
   await openPreview(page);
   const address = panel(page).locator('.preview-path');
-  await address.fill('cmd://scripts/gen.sh?abc=def&x=1');
+  await address.fill('cgi://scripts/gen.sh?abc=def&x=1');
   await address.press('Enter');
   let frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Command abc=def&x=1' }).waitFor();
-  assert.equal(await address.inputValue(), 'cmd://scripts/gen.sh?abc=def&x=1');
+  assert.equal(await address.inputValue(), 'cgi://scripts/gen.sh?abc=def&x=1');
   assert.equal(await panel(page).getByRole('button', { name: '运行CGI' }).count(), 0);
   await until(async () => (await frame.locator('img').evaluate((element) => element.naturalWidth)) === 1);
   await frame.getByRole('link', { name: 'other' }).click();
   frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Other result' }).waitFor();
   assert.equal(await frame.locator('#script').innerText(), '/scripts/other.sh');
-  await until(async () => (await address.inputValue()) === 'cmd://scripts/other.sh?x=2');
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?x=2');
   await panel(page).getByRole('button', { name: '后退' }).click();
   frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Command abc=def&x=1' }).waitFor();
@@ -189,10 +189,10 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   await panel(page).getByRole('link', { name: 'Run other' }).click();
   frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Other result' }).waitFor();
-  await until(async () => (await address.inputValue()) === 'cmd://scripts/other.sh?from=md');
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?from=md');
   await panel(page).getByRole('button', { name: '后退' }).click();
   await panel(page).getByRole('heading', { name: 'Notes' }).waitFor();
-  await address.fill('cmd://scripts/other.sh');
+  await address.fill('cgi://scripts/other.sh');
   await address.press('Enter');
   frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Other result' }).waitFor();
@@ -205,8 +205,8 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   await panel(page).getByRole('button', { name: '运行CGI' }).click();
   frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Other result' }).waitFor();
-  await until(async () => (await address.inputValue()) === 'cmd://scripts/other.sh');
-  await address.fill('cmd://scripts/slow.sh');
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh');
+  await address.fill('cgi://scripts/slow.sh');
   await address.press('Enter');
   const progress = panel(page).locator('.preview-progress');
   await progress.waitFor();
@@ -219,7 +219,7 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   assert.equal(await frame.getByRole('heading', { name: 'Slow result 1' }).isVisible(), true);
   await progress.waitFor({ state: 'hidden' });
   await frame.getByRole('heading', { name: 'Slow result 2' }).waitFor();
-  await address.fill('cmd://scripts/flaky.sh');
+  await address.fill('cgi://scripts/flaky.sh');
   await address.press('Enter');
   frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
@@ -234,24 +234,46 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   await progress.waitFor({ state: 'hidden' });
   await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
   await errorCard.waitFor({ state: 'hidden' });
-  await address.fill('cmd://scripts/flaky.sh');
+  await address.fill('cgi://scripts/flaky.sh');
   await address.press('Enter');
   await errorCard.waitFor();
   await progress.waitFor({ state: 'hidden' });
   await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
-  await address.fill('cmd://scripts/markdown.sh');
+  await address.fill('cgi://scripts/markdown.sh');
   await address.press('Enter');
   await panel(page).getByRole('heading', { name: 'Markdown result' }).waitFor();
   await until(async () => (await panel(page).locator('.preview-markdown img').evaluate((element) => element.naturalWidth)) === 1);
-  await address.fill('cmd://scripts/text.sh');
+  await address.fill('cgi://scripts/text.sh');
   await address.press('Enter');
   const plain = panel(page).locator('.preview-text');
   await plain.filter({ hasText: 'Plain result' }).waitFor();
   assert.equal((await plain.innerText()).trim(), 'Plain result');
-  await address.fill('cmd://scripts/fail.sh');
+  await address.fill('cgi://scripts/fail.sh');
   await address.press('Enter');
   await page.locator('.notification.error .notification-text').filter({ hasText: 'boom' }).waitFor();
   assert.equal((await plain.innerText()).trim(), 'Plain result');
+  assert.deepEqual(errors, []);
+}));
+
+test('a cgi onclick from another plugin opens its page here, and other content clicks are ignored', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-click', lists, async ({ home, page, errors }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  const gen = join(scripts, 'gen.sh');
+  writeFileSync(gen, '#!/bin/sh\nprintf \'<h1>Linked %s</h1>\' "$QUERY_STRING"\n');
+  chmodSync(gen, 0o755);
+  await openPreview(page);
+  const workspaceId = await page.evaluate(async () => (await window.wangcai.call('request', 'terminal-agent', 'config')).active);
+  const click = { type: 'cgi', uri: 'cgi://scripts/gen.sh?from=click', machine, workspaceId, cwd: home };
+  await page.evaluate((payload) => window.wangcai.call('publish', 'onclick', payload, 'window'), click);
+  const frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Linked from=click' }).waitFor();
+  await until(async () => (await panel(page).locator('.preview-path').inputValue()) === 'cgi://scripts/gen.sh?from=click');
+  // A content this view does not draw does not replace the page.
+  await page.evaluate((payload) => window.wangcai.call('publish', 'onclick', payload, 'window'), {
+    type: 'exec', uri: 'exec://git%20status', machine, workspaceId, cwd: home,
+  });
+  await page.waitForTimeout(200);
+  assert.equal(await panel(page).locator('.preview-path').inputValue(), 'cgi://scripts/gen.sh?from=click');
   assert.deepEqual(errors, []);
 }));
 
@@ -1452,7 +1474,7 @@ test('a link this view does not draw is handed to the plugin that does', { timeo
   await panel(page).getByRole('link', { name: 'code' }).click();
   await until(async () => (await page.evaluate(() => window.clicks)).length === 2);
   assert.deepEqual(await page.evaluate(() => window.clicks), [
-    { type: 'directory', path: join(home, 'sub') },
+    { type: 'file', path: join(home, 'sub') },
     { type: 'file', path: join(home, 'code.ts') },
   ]);
   // The page stays where it was: neither click was this view's to draw.

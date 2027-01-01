@@ -105,11 +105,6 @@ export function activate(context: MainContext) {
     return clipboard.readText();
   });
 
-  // Where a link in a page lands: whether the path names a directory, which decides who opens it, or null when
-  // nothing there is named.
-  const offStat = context.ui.handle('stat', ({ machine, path }: { machine: FileClick['machine']; path: string }) =>
-    withConnection(machine, async (connection) => (await connection.fs.stat(path))?.isDirectory ?? null));
-
   const offWorkspaceCwd = context.ui.handle('workspace-cwd', ({ workspaceId }: { workspaceId?: string }) =>
     context.request<string>(workspaceAlias, 'cwd', { workspaceId }));
 
@@ -158,7 +153,6 @@ export function activate(context: MainContext) {
     offWrite();
     offCopy();
     offPaste();
-    offStat();
     offWorkspaceCwd();
     offRun();
     offStatusReply();
