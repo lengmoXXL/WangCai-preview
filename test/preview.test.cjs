@@ -139,6 +139,31 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   const failing = join(scripts, 'fail.sh');
   writeFileSync(failing, '#!/bin/sh\necho boom >&2\nexit 2\n');
   chmodSync(failing, 0o755);
+  const slow = join(scripts, 'slow.sh');
+  writeFileSync(slow, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/slow.count" ]; then count=$(cat "$PWD/slow.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/slow.count"',
+    'sleep 1',
+    'printf \'<h1>Slow result %s</h1>\' "$count"',
+    '',
+  ].join('\n'));
+  chmodSync(slow, 0o755);
+  const flaky = join(scripts, 'flaky.sh');
+  writeFileSync(flaky, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/flaky.count" ]; then count=$(cat "$PWD/flaky.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/flaky.count"',
+    'if [ "$count" = "1" ]; then printf \'<h1>Kept result</h1>\'; exit 0; fi',
+    'echo refresh-failed >&2',
+    'exit 1',
+    '',
+  ].join('\n'));
+  chmodSync(flaky, 0o755);
   writeFileSync(join(home, 'pic.png'), png);
   writeFileSync(join(home, 'notes.md'), '# Notes\n\n[Run other](cmd://scripts/other.sh?from=md)\n');
   await openPreview(page);
@@ -181,6 +206,38 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Other result' }).waitFor();
   await until(async () => (await address.inputValue()) === 'cmd://scripts/other.sh');
+  await address.fill('cmd://scripts/slow.sh');
+  await address.press('Enter');
+  const progress = panel(page).locator('.preview-progress');
+  await progress.waitFor();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Slow result 1' }).waitFor();
+  await progress.waitFor({ state: 'hidden' });
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await progress.waitFor();
+  assert.equal(await frame.getByRole('heading', { name: 'Slow result 1' }).isVisible(), true);
+  await progress.waitFor({ state: 'hidden' });
+  await frame.getByRole('heading', { name: 'Slow result 2' }).waitFor();
+  await address.fill('cmd://scripts/flaky.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  const errorCard = page.locator('.notification.error').filter({ hasText: 'refresh-failed' });
+  await errorCard.waitFor();
+  await progress.waitFor({ state: 'hidden' });
+  await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
+  await errorCard.waitFor({ state: 'hidden' });
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await errorCard.waitFor();
+  await progress.waitFor({ state: 'hidden' });
+  await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
+  await errorCard.waitFor({ state: 'hidden' });
+  await address.fill('cmd://scripts/flaky.sh');
+  await address.press('Enter');
+  await errorCard.waitFor();
+  await progress.waitFor({ state: 'hidden' });
+  await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
   await address.fill('cmd://scripts/markdown.sh');
   await address.press('Enter');
   await panel(page).getByRole('heading', { name: 'Markdown result' }).waitFor();

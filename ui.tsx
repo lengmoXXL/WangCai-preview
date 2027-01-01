@@ -17,7 +17,7 @@ let context: UiContext;
 
 type CmdSource = { query: string; href: string; cwd: string };
 type PreviewFile = FileClick & { command?: CmdSource };
-type Shown = { file?: PreviewFile; address?: string; content?: string; kind?: Kind; failed?: boolean; revision?: number };
+type Shown = { file?: PreviewFile; address?: string; content?: string; kind?: Kind; failed?: boolean; loading?: boolean; revision?: number };
 type VisitState = {
   file: PreviewFile;
   holder?: string;
@@ -28,6 +28,7 @@ type VisitState = {
   related: string[];
   revision?: number;
   force?: boolean;
+  loading?: boolean;
 };
 type Tab = {
   key: string;
@@ -76,8 +77,12 @@ const readContent = async (file: FileClick, signal: AbortSignal) => {
 const refresh = async (tab: Tab, visit: VisitState, force = false) => {
   visit.reading?.abort();
   const reading = visit.reading = new AbortController();
+  const wasLoading = Boolean(visit.loading);
+  visit.loading = true;
+  if (!wasLoading) tab.paint();
   let same = false;
   let relatedChanged = false;
+  let failed = false;
   try {
     let content: string;
     let kind: Kind;
@@ -105,21 +110,25 @@ const refresh = async (tab: Tab, visit: VisitState, force = false) => {
     visit.related = related;
   } catch (problem) {
     if (reading.signal.aborted) return;
+    failed = true;
     const message = (problem as Error).message;
-    if (!(visit.result && 'failed' in visit.result && visit.failure === message)) context.notify.error(message);
+    const hasContent = visit.result !== undefined && 'content' in visit.result;
+    const shownFailure = visit.result !== undefined && 'failed' in visit.result;
+    if (visit.failure !== message || (!shownFailure && !hasContent)) context.notify.error(message);
     visit.failure = message;
-    visit.result = { failed: true };
+    if (!hasContent) visit.result = { failed: true };
   }
   visit.reading = undefined;
+  visit.loading = false;
   if (relatedChanged && visit.holder) {
     watch(visit.holder, visit.file, () => {
       if (tab.visit === visit) scheduleRefresh(tab, visit);
     }, visit.related);
   }
-  if (!same || force) {
-    visit.revision = (visit.revision ?? 0) + 1;
-    tab.paint();
-  }
+  const hasContent = visit.result !== undefined && 'content' in visit.result;
+  if (!failed && (!same || force)) visit.revision = (visit.revision ?? 0) + 1;
+  else if (failed && !hasContent) visit.revision = (visit.revision ?? 0) + 1;
+  tab.paint();
 };
 
 // A save reaches a file in more than one event (truncate, write, rename), so changes wait out the burst before a read.
@@ -157,6 +166,7 @@ const reload = (tab: Tab) => {
     visit.result = undefined;
     tab.paint();
   }
+  visit.failure = undefined;
   void refresh(tab, visit, Boolean(visit.file.command) || kindOf(visit.file.path) === 'html');
 };
 
@@ -172,7 +182,7 @@ const show = (tab: Tab, file: PreviewFile) => {
   stopShowing(tab);
   // History can return the same file object, but its read and watch belong to this visit.
   const holder = file.command || kindOf(file.path) !== 'other' ? crypto.randomUUID() : undefined;
-  const visit = tab.visit = { file, holder, related: [] };
+  const visit = tab.visit = { file, holder, related: [], loading: holder !== undefined };
   tab.paint();
   if (holder) {
     watch(holder, file, () => {
@@ -190,7 +200,10 @@ const navigate = (tab: Tab, file: PreviewFile) => {
     && machineKey(standing.machine) === machineKey(file.machine)
     && Boolean(standing.command) === Boolean(file.command)
     && standing.command?.query === file.command?.query) {
-    if (file.command && tab.visit) void refresh(tab, tab.visit);
+    if (file.command && tab.visit) {
+      tab.visit.failure = undefined;
+      void refresh(tab, tab.visit);
+    }
     return;
   }
   tab.history = [...tab.history.slice(0, tab.index + 1), file];
@@ -670,7 +683,7 @@ export function open(scope: UiContext, record?: TabRecord) {
     const root = createRoot(container);
     view.paint = () => {
       const file = view.visit?.file;
-      root.render(<Page shown={{ file, ...view.visit?.result, revision: view.visit?.revision, address: file?.command?.href ?? file?.path }}
+      root.render(<Page shown={{ file, ...view.visit?.result, loading: view.visit?.loading, revision: view.visit?.revision, address: file?.command?.href ?? file?.path }}
         back={view.index > 0 ? () => step(view, -1) : undefined}
         forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
         reload={view.visit?.holder ? () => reload(view) : undefined}
@@ -785,6 +798,7 @@ function Page({ shown, back, forward, reload, follow, navigate, runCgi }: {
   const address = shown.address ?? file?.path;
   const onRunCgi = file && !file.command ? runCgi : undefined;
   return <section className="preview" aria-label={identity.title} style={{ fontFamily: font.family, fontSize: font.size }}>
+    {shown.loading && <div className="preview-progress" role="progressbar" aria-label="加载中" />}
     {kind === 'csv' && file
       ? <CsvPreview key={`${machineKey(file.machine)}:${file.command?.href ?? file.path}`} file={file} content={shown.content} failed={shown.failed}
           address={address} onNavigate={navigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload} />
