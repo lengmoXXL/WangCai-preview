@@ -534,14 +534,14 @@ async function workspaceCwd(tab: Tab) {
   }
 }
 
-async function commandTarget(tab: Tab, href: string) {
+async function commandTarget(tab: Tab, href: string, knownCwd?: string) {
   const source = tab.visit?.file;
   const machine = source?.machine ?? activeMachine;
   if (!machine) {
     context.notify.error('没有可用的工作区');
     return undefined;
   }
-  const cwd = source?.command?.cwd ?? await workspaceCwd(tab);
+  const cwd = source?.command?.cwd ?? knownCwd ?? await workspaceCwd(tab);
   if (!cwd) return undefined;
   const after = href.slice('cmd://'.length).split('#')[0];
   const at = after.indexOf('?');
@@ -595,6 +595,19 @@ async function submitAddress(tab: Tab, value: string) {
     return;
   }
   navigate(tab, { type: 'file', machine, path });
+}
+
+async function runCgi(tab: Tab) {
+  const source = tab.visit;
+  const page = source?.file;
+  if (!page || page.command) return;
+  const cwd = await workspaceCwd(tab);
+  if (!cwd || tab.visit !== source) return;
+  const base = cwd.replace(/\/$/, '');
+  const relative = page.path.startsWith(`${base}/`) ? page.path.slice(base.length + 1) : page.path;
+  const href = `cmd://${relative.split('/').map(encodeURIComponent).join('/')}`;
+  const target = await commandTarget(tab, href, cwd);
+  if (target && tab.visit === source) navigate(tab, target);
 }
 
 const follow = async (tab: Tab, href: string) => {
@@ -662,7 +675,8 @@ export function open(scope: UiContext, record?: TabRecord) {
         forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
         reload={view.visit?.holder ? () => reload(view) : undefined}
         follow={(href) => void follow(view, href)}
-        navigate={(value) => void submitAddress(view, value)} />);
+        navigate={(value) => void submitAddress(view, value)}
+        runCgi={() => void runCgi(view)} />);
     };
     view.paint();
     const sent = waiting.get(view.key);
@@ -678,10 +692,11 @@ export function open(scope: UiContext, record?: TabRecord) {
   } });
 }
 
-function Header({ file, address, onNavigate, back, forward, reload, children }: {
+function Header({ file, address, onNavigate, onRunCgi, back, forward, reload, children }: {
   file?: FileClick;
   address?: string;
   onNavigate?: (value: string) => void;
+  onRunCgi?: () => void;
   back?: () => void;
   forward?: () => void;
   reload?: () => void;
@@ -714,15 +729,17 @@ function Header({ file, address, onNavigate, back, forward, reload, children }: 
       }}
       onBlur={() => setDraft(current)} />
     {children}
+    {onRunCgi && <button className="preview-head-action" type="button" onClick={onRunCgi}>运行CGI</button>}
   </header>;
 }
 
-function CsvPreview({ file, content, failed, address, onNavigate, back, forward, reload }: {
+function CsvPreview({ file, content, failed, address, onNavigate, onRunCgi, back, forward, reload }: {
   file: FileClick;
   content?: string;
   failed?: boolean;
   address?: string;
   onNavigate?: (value: string) => void;
+  onRunCgi?: () => void;
   back?: () => void;
   forward?: () => void;
   reload?: () => void;
@@ -734,7 +751,7 @@ function CsvPreview({ file, content, failed, address, onNavigate, back, forward,
     setSearch('');
   };
   return <>
-    <Header file={file} address={address} onNavigate={onNavigate} back={back} forward={forward} reload={reload}>
+    <Header file={file} address={address} onNavigate={onNavigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload}>
       {searchOpen && <input className="preview-search" aria-label="全局搜索" placeholder="搜索全部列…" autoFocus value={search}
         onChange={(event) => setSearch(event.target.value)}
         onKeyDown={(event) => {
@@ -754,23 +771,25 @@ function CsvPreview({ file, content, failed, address, onNavigate, back, forward,
 
 type LinkClick = (href: string) => void;
 
-function Page({ shown, back, forward, reload, follow, navigate }: {
+function Page({ shown, back, forward, reload, follow, navigate, runCgi }: {
   shown: Shown;
   back?: () => void;
   forward?: () => void;
   reload?: () => void;
   follow: LinkClick;
   navigate: (value: string) => void;
+  runCgi: () => void;
 }) {
   const file = shown.file;
   const kind = shown.kind ?? (file?.command ? 'html' : file && kindOf(file.path));
   const address = shown.address ?? file?.path;
+  const onRunCgi = file && !file.command ? runCgi : undefined;
   return <section className="preview" aria-label={identity.title} style={{ fontFamily: font.family, fontSize: font.size }}>
     {kind === 'csv' && file
       ? <CsvPreview key={`${machineKey(file.machine)}:${file.command?.href ?? file.path}`} file={file} content={shown.content} failed={shown.failed}
-          address={address} onNavigate={navigate} back={back} forward={forward} reload={reload} />
+          address={address} onNavigate={navigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload} />
       : <>
-        <Header file={file} address={address} onNavigate={navigate} back={back} forward={forward} reload={reload} />
+        <Header file={file} address={address} onNavigate={navigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload} />
         {!file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
           : kind === 'other' ? <div className="preview-message">{noPreview}</div>
           : shown.content === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>

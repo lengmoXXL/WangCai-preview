@@ -148,6 +148,7 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   let frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Command abc=def&x=1' }).waitFor();
   assert.equal(await address.inputValue(), 'cmd://scripts/gen.sh?abc=def&x=1');
+  assert.equal(await panel(page).getByRole('button', { name: '运行CGI' }).count(), 0);
   await until(async () => (await frame.locator('img').evaluate((element) => element.naturalWidth)) === 1);
   await frame.getByRole('link', { name: 'other' }).click();
   frame = panel(page).locator('.preview-frame').contentFrame();
@@ -173,6 +174,13 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   await address.fill('notes.md');
   await address.press('Enter');
   await panel(page).getByRole('heading', { name: 'Notes' }).waitFor();
+  await address.fill('scripts/other.sh');
+  await address.press('Enter');
+  await panel(page).locator('.preview-message').filter({ hasText: '这种文件没有预览' }).waitFor();
+  await panel(page).getByRole('button', { name: '运行CGI' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cmd://scripts/other.sh');
   await address.fill('cmd://scripts/markdown.sh');
   await address.press('Enter');
   await panel(page).getByRole('heading', { name: 'Markdown result' }).waitFor();
