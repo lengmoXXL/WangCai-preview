@@ -17,7 +17,8 @@ let context: UiContext;
 
 type CmdSource = { query: string; href: string; cwd: string };
 type PreviewFile = FileClick & { command?: CmdSource };
-type Shown = { file?: PreviewFile; address?: string; content?: string; kind?: Kind; failed?: boolean; loading?: boolean; revision?: number };
+type Display = { file: PreviewFile; content: string; kind: Kind; revision?: number };
+type Shown = { file?: PreviewFile; address?: string; content?: string; kind?: Kind; failed?: boolean; loading?: boolean; revision?: number; retained?: Display };
 type VisitState = {
   file: PreviewFile;
   holder?: string;
@@ -33,6 +34,7 @@ type VisitState = {
 type Tab = {
   key: string;
   visit?: VisitState;
+  display?: Display;
   history: PreviewFile[];
   index: number;
   paint: () => void;
@@ -164,6 +166,7 @@ const reload = (tab: Tab) => {
   }
   if (visit.result && 'failed' in visit.result) {
     visit.result = undefined;
+    visit.loading = true;
     tab.paint();
   }
   visit.failure = undefined;
@@ -179,6 +182,12 @@ const stopShowing = (tab: Tab) => {
 };
 
 const show = (tab: Tab, file: PreviewFile) => {
+  const previous = tab.visit;
+  if (previous?.result && 'content' in previous.result) {
+    tab.display = { file: previous.file, content: previous.result.content, kind: previous.result.kind, revision: previous.revision };
+  } else if (previous && previous.holder === undefined && !previous.result) {
+    tab.display = undefined;
+  }
   stopShowing(tab);
   // History can return the same file object, but its read and watch belong to this visit.
   const holder = file.command || kindOf(file.path) !== 'other' ? crypto.randomUUID() : undefined;
@@ -201,8 +210,10 @@ const navigate = (tab: Tab, file: PreviewFile) => {
     && Boolean(standing.command) === Boolean(file.command)
     && standing.command?.query === file.command?.query) {
     if (file.command && tab.visit) {
-      tab.visit.failure = undefined;
-      void refresh(tab, tab.visit);
+      const visit = tab.visit;
+      visit.failure = undefined;
+      if (visit.result && 'failed' in visit.result) visit.result = undefined;
+      void refresh(tab, visit);
     }
     return;
   }
@@ -682,8 +693,14 @@ export function open(scope: UiContext, record?: TabRecord) {
   scope.host.tabs({ ...identity, workspaceId, mount(container) {
     const root = createRoot(container);
     view.paint = () => {
-      const file = view.visit?.file;
-      root.render(<Page shown={{ file, ...view.visit?.result, loading: view.visit?.loading, revision: view.visit?.revision, address: file?.command?.href ?? file?.path }}
+      const visit = view.visit;
+      const file = visit?.file;
+      const result = visit?.result;
+      const retained = view.display
+        && !(result && 'content' in result)
+        && (visit?.loading || (result !== undefined && 'failed' in result))
+        ? view.display : undefined;
+      root.render(<Page shown={{ file, ...result, loading: visit?.loading, revision: visit?.revision, retained, address: file?.command?.href ?? file?.path }}
         back={view.index > 0 ? () => step(view, -1) : undefined}
         forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
         reload={view.visit?.holder ? () => reload(view) : undefined}
@@ -746,8 +763,10 @@ function Header({ file, address, onNavigate, onRunCgi, back, forward, reload, ch
   </header>;
 }
 
-function CsvPreview({ file, content, failed, address, onNavigate, onRunCgi, back, forward, reload }: {
+function CsvPreview({ file, headerFile, readOnly, content, failed, address, onNavigate, onRunCgi, back, forward, reload }: {
   file: FileClick;
+  headerFile?: FileClick;
+  readOnly?: boolean;
   content?: string;
   failed?: boolean;
   address?: string;
@@ -764,7 +783,7 @@ function CsvPreview({ file, content, failed, address, onNavigate, onRunCgi, back
     setSearch('');
   };
   return <>
-    <Header file={file} address={address} onNavigate={onNavigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload}>
+    <Header file={headerFile ?? file} address={address} onNavigate={onNavigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload}>
       {searchOpen && <input className="preview-search" aria-label="全局搜索" placeholder="搜索全部列…" autoFocus value={search}
         onChange={(event) => setSearch(event.target.value)}
         onKeyDown={(event) => {
@@ -778,7 +797,7 @@ function CsvPreview({ file, content, failed, address, onNavigate, onRunCgi, back
       </button>
     </Header>
     {content === undefined ? <div className="preview-message">{failed ? '读取失败' : '正在读取…'}</div>
-      : <CsvPage text={content} file={file} search={search} searchOpen={searchOpen} />}
+      : <CsvPage text={content} file={file} search={search} searchOpen={searchOpen} readOnly={readOnly} />}
   </>;
 }
 
@@ -797,20 +816,28 @@ function Page({ shown, back, forward, reload, follow, navigate, runCgi }: {
   const kind = shown.kind ?? (file?.command ? 'html' : file && kindOf(file.path));
   const address = shown.address ?? file?.path;
   const onRunCgi = file && !file.command ? runCgi : undefined;
+  const retained = shown.retained;
+  const pageFile = retained?.file ?? file;
+  const pageKind = retained?.kind ?? kind;
+  const pageContent = retained?.content ?? shown.content;
+  const pageRevision = retained?.revision ?? shown.revision;
+  const failed = retained ? false : shown.failed;
+  const onLink: LinkClick = retained ? () => {} : follow;
+  const pageKey = pageFile ? `${machineKey(pageFile.machine)}:${pageFile.command?.href ?? pageFile.path}` : '';
   return <section className="preview" aria-label={identity.title} style={{ fontFamily: font.family, fontSize: font.size }}>
     {shown.loading && <div className="preview-progress" role="progressbar" aria-label="加载中" />}
-    {kind === 'csv' && file
-      ? <CsvPreview key={`${machineKey(file.machine)}:${file.command?.href ?? file.path}`} file={file} content={shown.content} failed={shown.failed}
-          address={address} onNavigate={navigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload} />
+    {pageKind === 'csv' && pageFile
+      ? <CsvPreview key={pageKey} file={pageFile} headerFile={file}
+          readOnly={Boolean(retained)} content={pageContent} failed={failed} address={address} onNavigate={navigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload} />
       : <>
         <Header file={file} address={address} onNavigate={navigate} onRunCgi={onRunCgi} back={back} forward={forward} reload={reload} />
-        {!file ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
-          : kind === 'other' ? <div className="preview-message">{noPreview}</div>
-          : shown.content === undefined ? <div className="preview-message">{shown.failed ? '读取失败' : '正在读取…'}</div>
-          : kind === 'image' ? <div className="preview-image"><ImagePage src={shown.content} alt={file.path} /></div>
-          : kind === 'text' ? <pre className="preview-text">{shown.content}</pre>
-          : kind === 'markdown' ? <MarkdownPage text={shown.content} onLink={follow} />
-          : <HtmlFrame text={shown.content} version={shown.revision ?? 0} onLink={follow} />}
+        {!pageFile ? <div className="preview-message">在 editor 里点「预览」把文件送到这里</div>
+          : pageKind === 'other' ? <div className="preview-message">{noPreview}</div>
+          : pageContent === undefined ? <div className="preview-message">{failed ? '读取失败' : '正在读取…'}</div>
+          : pageKind === 'image' ? <div key={pageKey} className="preview-image"><ImagePage src={pageContent} alt={pageFile.path} /></div>
+          : pageKind === 'text' ? <pre key={pageKey} className="preview-text">{pageContent}</pre>
+          : pageKind === 'markdown' ? <MarkdownPage key={pageKey} text={pageContent} onLink={onLink} />
+          : <HtmlFrame key={pageKey} text={pageContent} version={pageRevision ?? 0} onLink={onLink} />}
       </>}
   </section>;
 }
@@ -1091,15 +1118,18 @@ function ResizablePage({ pageClassName, pageTag = 'div', onScroll, children }: {
 
 // A CSV page shows the parsed table; filtering changes only the view, while edits to cells or rows and columns
 // write the table back to the file. Clicking or dragging selects cells.
-function CsvPage({ text, file, search, searchOpen }: {
+function CsvPage({ text, file, search, searchOpen, readOnly }: {
   text: string;
   file: FileClick;
   search: string;
   searchOpen: boolean;
+  readOnly?: boolean;
 }) {
   const [doc, setDoc] = useState(() => parseCsv(text));
   const docRef = useRef(doc);
   docRef.current = doc;
+  const readOnlyRef = useRef(Boolean(readOnly));
+  readOnlyRef.current = Boolean(readOnly);
   const gridRef = useRef<HTMLDivElement>(null);
   const [saving, setSaving] = useState(false);
   const busy = useRef(false);
@@ -1354,6 +1384,7 @@ function CsvPage({ text, file, search, searchOpen }: {
     adjustFilters?: (filters: ColumnFiltersState) => ColumnFiltersState,
     adjustWidths?: (widths: Record<number, number>) => Record<number, number>,
   ) => {
+    if (readOnlyRef.current) return;
     if (busy.current) {
       context.notify.error('正在保存，请稍后再试');
       return;
@@ -1381,6 +1412,7 @@ function CsvPage({ text, file, search, searchOpen }: {
     }
   };
   const undo = async () => {
+    if (readOnlyRef.current) return;
     if (busy.current) {
       context.notify.error('正在保存，请稍后再试');
       return;
@@ -1424,6 +1456,7 @@ function CsvPage({ text, file, search, searchOpen }: {
     });
   };
   const startEdit = (fileRow: number, col: number, value: string) => {
+    if (readOnlyRef.current) return;
     if (busy.current) {
       context.notify.error('正在保存，请稍后再试');
       return;
@@ -1649,6 +1682,7 @@ function CsvPage({ text, file, search, searchOpen }: {
     syncHorizontal();
   };
   const startDrag = (event: ReactDragEvent<Element>, next: CsvDrag) => {
+    if (readOnlyRef.current) return;
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData('text/plain', '');
     dragRef.current = next;
@@ -1858,6 +1892,7 @@ function CsvPage({ text, file, search, searchOpen }: {
   };
   const keyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return;
+    if (readOnlyRef.current && !((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c')) return;
     if (event.key === 'Backspace' || event.key === 'Delete') {
       const range = selectionRef.current;
       if (!range) return;
@@ -1927,6 +1962,7 @@ function CsvPage({ text, file, search, searchOpen }: {
     colEnd: Math.max(selection.anchor.col, selection.focus.col),
   } : null;
   const openMenu = (target: { kind: 'row'; fileRow: number } | { kind: 'column'; col: number } | { kind: 'corner' }, x: number, y: number) => {
+    if (readOnlyRef.current) return;
     setOpenFilter(null);
     setMenu({ ...target, x: Math.max(4, Math.min(x, window.innerWidth - 150)), y: Math.max(4, Math.min(y, window.innerHeight - 140)) });
   };
@@ -2297,6 +2333,7 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '',
 // the document asks for what to show.
 function HtmlFrame({ text, version, onLink }: { text: string; version: number; onLink: LinkClick }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const onLinkRef = useRef(onLink);
   const token = useRef(crypto.randomUUID());
   const scroll = useRef<ScrollPosition>({ x: 0, y: 0 });
   const latest = useRef(text);
@@ -2337,6 +2374,9 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
     target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true, token.current) }, '*');
   };
 
+  useLayoutEffect(() => {
+    onLinkRef.current = onLink;
+  });
   useLayoutEffect(() => {
     latest.current = text;
     latestVersion.current = version;
@@ -2381,7 +2421,7 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
         return;
       }
       if (typeof href === 'string' && clicked && /^(?:cmd|file):\/\//i.test(href)) {
-        onLink(href);
+        onLinkRef.current(href);
         return;
       }
       const at = event.data?.[scrollMessage] as ScrollPosition | undefined;

@@ -211,6 +211,7 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   const progress = panel(page).locator('.preview-progress');
   await progress.waitFor();
   frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
   await frame.getByRole('heading', { name: 'Slow result 1' }).waitFor();
   await progress.waitFor({ state: 'hidden' });
   await panel(page).getByRole('button', { name: '刷新' }).click();
@@ -250,6 +251,7 @@ test('the address bar runs cmd:// files and follows cmd:// and file:// links', {
   await address.fill('cmd://scripts/fail.sh');
   await address.press('Enter');
   await page.locator('.notification.error .notification-text').filter({ hasText: 'boom' }).waitFor();
+  assert.equal((await plain.innerText()).trim(), 'Plain result');
   assert.deepEqual(errors, []);
 }));
 
