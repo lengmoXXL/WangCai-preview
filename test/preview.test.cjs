@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { chmodSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { until, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
 
@@ -253,6 +254,176 @@ test('the address bar runs cgi:// files and follows cgi:// and file:// links', {
   await page.locator('.notification.error .notification-text').filter({ hasText: 'boom' }).waitFor();
   assert.equal((await plain.innerText()).trim(), 'Plain result');
   assert.deepEqual(errors, []);
+}));
+
+test('a command page follows standard CGI links and GET forms', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-standard', lists, async ({ home, page, errors }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  const standard = join(scripts, 'standard.sh');
+  writeFileSync(standard, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    'case "$QUERY_STRING" in',
+    "  prefix=*) printf '<h1>Prefix %s</h1><a href=\"?\">refresh</a>' \"$QUERY_STRING\" ;;",
+    "  view=*) printf '<h1>View %s</h1><a href=\"?\">refresh</a><a href=\"\">empty</a><form method=\"get\"><button type=\"submit\">空表单</button></form>' \"$QUERY_STRING\" ;;",
+    "  *) printf '<h1>Home</h1><a href=\"standard.sh?view=objects\">objects</a><a href=\"?view=relative\">relative</a><a href=\"\">empty</a><form method=\"get\"><label>前缀 <input name=\"prefix\" value=\"blog/\"></label><button type=\"submit\">浏览</button></form><form method=\"get\" action=\"standard.sh?ignored=1\"><label>查询 <input name=\"prefix\" value=\"query/\"></label><button type=\"submit\">带查询提交</button></form><form method=\"get\" action=\"standard.sh?ignored=2\"><label>覆盖 <input name=\"prefix\" value=\"override/\"></label><button type=\"submit\" formaction=\"other.sh?ignored=3\">覆盖提交</button></form><form method=\"post\" action=\"standard.sh?post=1\"><button type=\"submit\">POST</button></form><form method=\"post\" action=\"standard.sh?ignored=4\"><label>覆盖方法 <input name=\"prefix\" value=\"method/\"></label><button type=\"submit\" formmethod=\"get\">覆盖方法提交</button></form><form method=\"get\" action=\"other.sh?ignored=5\"><label>空地址 <input name=\"prefix\" value=\"emptyaction/\"></label><button type=\"submit\" formaction=\"\">空地址提交</button></form><form method=\"post\" action=\"standard.sh?ignored=6\"><label>空方法 <input name=\"prefix\" value=\"emptymethod/\"></label><button type=\"submit\" formmethod=\"\">空方法提交</button></form>' ;;",
+    'esac',
+    '',
+  ].join('\n'));
+  chmodSync(standard, 0o755);
+  const other = join(scripts, 'other.sh');
+  writeFileSync(other, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Other %s</h1><a href=\"?\">refresh</a>' \"$QUERY_STRING\"",
+    '',
+  ].join('\n'));
+  chmodSync(other, 0o755);
+  const outside = mkdtempSync(join(tmpdir(), 'wangcai-preview-cgi-abs-'));
+  try {
+    mkdirSync(join(outside, 'deep'));
+    const absolute = join(outside, 'deep', 'abs.sh');
+    const sibling = join(outside, 'sibling.sh');
+    const child = join(outside, 'deep', 'child.sh');
+    writeFileSync(absolute, [
+      '#!/bin/sh',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      'case "$QUERY_STRING" in',
+      "  view=*) printf '<h1>Abs %s</h1><a href=\"../sibling.sh?from=parent\">parent</a><a href=\"child.sh?from=child\">nested</a><a href=\"?view=self\">self</a>' \"$QUERY_STRING\" ;;",
+      "  *) printf '<h1>Abs home</h1><a href=\"../sibling.sh?from=parent\">parent</a><a href=\"child.sh?from=child\">nested</a><a href=\"?view=self\">self</a>' ;;",
+      'esac',
+      '',
+    ].join('\n'));
+    chmodSync(absolute, 0o755);
+    writeFileSync(sibling, [
+      '#!/bin/sh',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      "printf '<h1>Sibling %s</h1><a href=\"?\">refresh</a>' \"$QUERY_STRING\"",
+      '',
+    ].join('\n'));
+    chmodSync(sibling, 0o755);
+    writeFileSync(child, [
+      '#!/bin/sh',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      "printf '<h1>Nested %s</h1>' \"$QUERY_STRING\"",
+      '',
+    ].join('\n'));
+    chmodSync(child, 0o755);
+    await openPreview(page);
+    const address = panel(page).locator('.preview-path');
+    await address.fill('cgi://scripts/standard.sh');
+    await address.press('Enter');
+    let frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await frame.getByRole('link', { name: 'empty' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh');
+    await frame.getByRole('link', { name: 'relative' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'View view=relative' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?view=relative');
+    await frame.getByRole('link', { name: 'refresh' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh');
+    await frame.getByRole('link', { name: 'objects' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'View view=objects' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?view=objects');
+    await frame.getByRole('link', { name: 'empty' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'View view=objects' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?view=objects');
+    await frame.getByRole('button', { name: '空表单' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh');
+    await panel(page).getByRole('button', { name: '后退' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'View view=objects' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?view=objects');
+    await panel(page).getByRole('button', { name: '后退' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh');
+    await panel(page).getByRole('button', { name: '前进' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'View view=objects' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?view=objects');
+    await frame.getByRole('link', { name: 'refresh' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh');
+    await frame.getByLabel('前缀').fill('images/');
+    await frame.getByRole('button', { name: '浏览' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Prefix prefix=images%2F' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?prefix=images%2F');
+    await frame.getByRole('link', { name: 'refresh' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('button', { name: '带查询提交' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Prefix prefix=query%2F' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?prefix=query%2F');
+    await frame.getByRole('link', { name: 'refresh' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('button', { name: '覆盖提交' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Other prefix=override%2F' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?prefix=override%2F');
+    await address.fill('cgi://scripts/standard.sh');
+    await address.press('Enter');
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await frame.getByRole('button', { name: 'POST' }).click();
+    await page.waitForTimeout(300);
+    assert.equal(await address.inputValue(), 'cgi://scripts/standard.sh');
+    assert.equal(await frame.getByRole('heading', { name: 'Home' }).isVisible(), true);
+    await frame.getByRole('button', { name: '覆盖方法提交' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Prefix prefix=method%2F' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?prefix=method%2F');
+    await frame.getByRole('link', { name: 'refresh' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('button', { name: '空地址提交' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Prefix prefix=emptyaction%2F' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?prefix=emptyaction%2F');
+    await frame.getByRole('link', { name: 'refresh' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('button', { name: '空方法提交' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Prefix prefix=emptymethod%2F' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?prefix=emptymethod%2F');
+    await frame.getByRole('link', { name: 'refresh' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await address.fill(`cgi://${absolute}`);
+    await address.press('Enter');
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Abs home' }).waitFor();
+    assert.equal(await address.inputValue(), `cgi://${absolute}`);
+    await frame.getByRole('link', { name: 'parent' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Sibling from=parent' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://${sibling}?from=parent`);
+    await panel(page).getByRole('button', { name: '后退' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Abs home' }).waitFor();
+    await frame.getByRole('link', { name: 'nested' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Nested from=child' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://${child}?from=child`);
+    await panel(page).getByRole('button', { name: '后退' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('link', { name: 'self' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Abs view=self' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://${absolute}?view=self`);
+    assert.deepEqual(errors, []);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
 }));
 
 test('a cgi onclick from another plugin opens its page here, and other content clicks are ignored', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-click', lists, async ({ home, page, errors }) => {

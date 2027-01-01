@@ -634,6 +634,26 @@ async function runCgi(tab: Tab) {
   if (target && tab.visit === source) navigate(tab, target);
 }
 
+function resolveCommandHref(page: PreviewFile, href: string) {
+  const command = page.command;
+  if (!command) return undefined;
+  const cwd = command.cwd.replace(/\/$/, '');
+  const encodedPath = `/${page.path.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/')}`;
+  const baseQuery = command.query ? `?${command.query}` : '';
+  let address: URL;
+  try {
+    address = new URL(href, `http://preview.local${encodedPath}${baseQuery}`);
+  } catch {
+    return undefined;
+  }
+  if (address.origin !== 'http://preview.local') return undefined;
+  const targetPath = decodePath(address.pathname);
+  const targetRelative = targetPath.startsWith(`${cwd}/`) ? targetPath.slice(cwd.length + 1) : targetPath;
+  if (!targetRelative) return undefined;
+  const encoded = targetRelative.split('/').map(encodeURIComponent).join('/');
+  return `cgi://${encoded}${address.search}`;
+}
+
 const follow = async (tab: Tab, href: string) => {
   const source = tab.visit;
   if (!source) return;
@@ -644,6 +664,13 @@ const follow = async (tab: Tab, href: string) => {
   }
   if (/^cgi:\/\//i.test(href)) {
     const target = await commandTarget(tab, href);
+    if (target && tab.visit === source) navigate(tab, target);
+    return;
+  }
+  if (page.command && !/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//')) {
+    const targetHref = resolveCommandHref(page, href);
+    if (!targetHref) return;
+    const target = await commandTarget(tab, targetHref, page.command.cwd);
     if (target && tab.visit === source) navigate(tab, target);
     return;
   }
@@ -856,7 +883,7 @@ function Page({ shown, back, forward, reload, follow, navigate, runCgi }: {
           : pageKind === 'image' ? <div key={pageKey} className="preview-image"><ImagePage src={pageContent} alt={pageFile.path} /></div>
           : pageKind === 'text' ? <pre key={pageKey} className="preview-text">{pageContent}</pre>
           : pageKind === 'markdown' ? <MarkdownPage key={pageKey} text={pageContent} onLink={onLink} />
-          : <HtmlFrame key={pageKey} text={pageContent} version={pageRevision ?? 0} onLink={onLink} />}
+          : <HtmlFrame key={pageKey} text={pageContent} version={pageRevision ?? 0} onLink={onLink} command={Boolean(pageFile.command)} />}
       </>}
   </section>;
 }
@@ -2291,14 +2318,43 @@ const readyMessage = '__wangcaiPreviewReady';
 const openMessage = '__wangcaiPreviewOpen';
 const clickMessage = '__wangcaiPreviewClick';
 // Core's preview shell handles links on a freshly loaded document, but an in-place update replaces its listener.
-const linkTracker = (token: string, external: boolean) => `window.addEventListener('click', (click) => {
+const linkTracker = (token: string, external: boolean, command: boolean) => `(() => {
+  const sendForm = (form, submitter) => {
+    const methodAttribute = (submitter?.getAttribute('formmethod') ?? form.getAttribute('method') ?? 'get').toLowerCase();
+    const method = methodAttribute === 'get' || methodAttribute === 'post' || methodAttribute === 'dialog' ? methodAttribute : 'get';
+    if (method !== 'get') return;
+    const noValidate = form.noValidate || Boolean(submitter?.hasAttribute('formnovalidate'));
+    if (!noValidate && typeof form.reportValidity === 'function' && !form.reportValidity()) return;
+    const params = new URLSearchParams();
+    const data = new FormData(form, submitter || undefined);
+    for (const [name, value] of data) {
+      if (typeof value === 'string') params.append(name, value);
+    }
+    const action = submitter?.getAttribute('formaction') ?? form.getAttribute('action') ?? '';
+    const hashAt = action.indexOf('#');
+    const hash = hashAt >= 0 ? action.slice(hashAt) : '';
+    const withoutHash = hashAt >= 0 ? action.slice(0, hashAt) : action;
+    const queryAt = withoutHash.indexOf('?');
+    const actionPath = queryAt >= 0 ? withoutHash.slice(0, queryAt) : withoutHash;
+    const query = params.toString();
+    const href = actionPath + '?' + query + hash;
+    window.parent.postMessage({ ${JSON.stringify(openMessage)}: href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
+  };
+  window.addEventListener('click', (click) => {
     if (!click.isTrusted) return;
     const node = click.composedPath().find((item) => item && /^(a|area)$/i.test(item.tagName ?? ''));
     if (!node) return;
-    const href = (node.getAttribute('href') ?? node.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '').trim();
+    const hrefAttribute = node.getAttribute('href') ?? node.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+    if (hrefAttribute === null) return;
+    const href = hrefAttribute.trim();
     if (href.startsWith('#')) return;
     click.preventDefault();
     if (/^(?:cgi|file):\\/\\//i.test(href)) {
+      window.parent.postMessage({ ${JSON.stringify(openMessage)}: href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
+      return;
+    }
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//')) {
+      if (!${command}) return;
       window.parent.postMessage({ ${JSON.stringify(openMessage)}: href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
       return;
     }
@@ -2308,10 +2364,38 @@ const linkTracker = (token: string, external: boolean) => `window.addEventListen
     if (address.protocol === 'http:' || address.protocol === 'https:') {
       window.parent.postMessage({ ${JSON.stringify(openMessage)}: address.href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
     }
-  }, true);`;
+  }, true);
+  window.addEventListener('click', (click) => {
+    if (!click.isTrusted || !${command} || click.defaultPrevented) return;
+    const control = click.composedPath().find((item) => {
+      if (!(item instanceof HTMLElement)) return false;
+      if (item.tagName === 'BUTTON') {
+        const type = (item.getAttribute('type') ?? '').toLowerCase();
+        return type !== 'reset' && type !== 'button';
+      }
+      if (item.tagName === 'INPUT') {
+        const type = (item.getAttribute('type') ?? '').toLowerCase();
+        return type === 'submit' || type === 'image';
+      }
+      return false;
+    });
+    if (!control) return;
+    const form = control.form;
+    if (!(form instanceof HTMLFormElement)) return;
+    click.preventDefault();
+    sendForm(form, control);
+  }, false);
+  window.addEventListener('submit', (submit) => {
+    if (!submit.isTrusted || !${command} || submit.defaultPrevented) return;
+    const form = submit.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    submit.preventDefault();
+    sendForm(form, submit.submitter || undefined);
+  }, false);
+})();`;
 // Reports the page's scroll position, keeps the preview shell's base font, and replaces the same frame's document when
 // the watched file changes.
-const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '', external = true) => `<script>(() => {
+const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '', external = true, command = false) => `<script>(() => {
   const base = () => document.querySelector('style[data-wangcai-base]')
     ?? (document.head?.firstElementChild?.tagName === 'STYLE' ? document.head.firstElementChild : null);
   const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY } }, '*');
@@ -2323,7 +2407,7 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '',
     clearTimeout(idle.get(target));
     idle.set(target, setTimeout(() => target.removeAttribute('data-scrolling'), 5000));
   }, { capture: true, passive: true });
-  ${followLinks ? linkTracker(token, external) : ''}
+  ${followLinks ? linkTracker(token, external, command) : ''}
   window.addEventListener('message', (event) => {
     const next = event.source === window.parent && event.data && event.data[${JSON.stringify(updateMessage)}];
     if (!next) return;
@@ -2350,9 +2434,10 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '',
 
 // The document asks for its content once, when it loads; the listener goes in before the frame loads, which is when
 // the document asks for what to show.
-function HtmlFrame({ text, version, onLink }: { text: string; version: number; onLink: LinkClick }) {
+function HtmlFrame({ text, version, onLink, command }: { text: string; version: number; onLink: LinkClick; command: boolean }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const onLinkRef = useRef(onLink);
+  const commandRef = useRef(command);
   const token = useRef(crypto.randomUUID());
   const scroll = useRef<ScrollPosition>({ x: 0, y: 0 });
   const latest = useRef(text);
@@ -2390,11 +2475,12 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
     sentVersion.current = nextVersion;
     ready.current = false;
     arm();
-    target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true, token.current) }, '*');
+    target.postMessage({ [updateMessage]: next + pageTracker(scroll.current, true, token.current, true, commandRef.current) }, '*');
   };
 
   useLayoutEffect(() => {
     onLinkRef.current = onLink;
+    commandRef.current = command;
   });
   useLayoutEffect(() => {
     latest.current = text;
@@ -2422,7 +2508,7 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
         sent.current = next;
         sentVersion.current = latestVersion.current;
         arm();
-        target.postMessage(next + pageTracker(scroll.current, true, token.current, false), '*');
+        target.postMessage(next + pageTracker(scroll.current, true, token.current, false, commandRef.current), '*');
         return;
       }
       if (event.data?.[readyMessage]) {
@@ -2439,7 +2525,10 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
         void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
         return;
       }
-      if (typeof href === 'string' && clicked && /^(?:cgi|file):\/\//i.test(href)) {
+      if (typeof href === 'string' && clicked && (
+        /^(?:cgi|file):\/\//i.test(href)
+        || (!/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//'))
+      )) {
         onLinkRef.current(href);
         return;
       }
