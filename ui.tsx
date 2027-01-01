@@ -2302,7 +2302,7 @@ const linkTracker = (token: string, external: boolean) => `window.addEventListen
       window.parent.postMessage({ ${JSON.stringify(openMessage)}: href, ${JSON.stringify(clickMessage)}: ${JSON.stringify(token)} }, '*');
       return;
     }
-    if (!external) return;
+    if (!${external}) return;
     let address;
     try { address = new URL(href, document.baseURI); } catch { return; }
     if (address.protocol === 'http:' || address.protocol === 'https:') {
