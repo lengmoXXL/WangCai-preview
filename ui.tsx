@@ -6,7 +6,7 @@ import { columnFilteringFeature, createColumnHelper, createFilteredRowModel, tab
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { parseCsv, parseTsv, serializeCsv, type CsvDocument } from './csv';
-import { encodeGatewayPath, gatewayPath, htmlPrologueEnd, imageMime, kindOf, machineKey, noPreview, outsideGatewayRoot, pieceSize, resolveInDirectory, unescapeHtml, type FileClick, type Font, type Kind, type UriClick } from './shared';
+import { encodeGatewayPath, gatewayGlobalPrefix, gatewayUrlPath, htmlPrologueEnd, imageMime, kindOf, machineKey, noPreview, outsideGatewayRoot, pieceSize, resolveInDirectory, unescapeHtml, type FileClick, type Font, type Kind, type UriClick } from './shared';
 import './style.css';
 
 let preview: { url: string; message: string };
@@ -18,7 +18,7 @@ let context: UiContext;
 type CgiFieldValue = string | File;
 type CgiForm = { enctype: string; fields: Array<[string, CgiFieldValue]> };
 type CgiPost = CgiForm & { location: string };
-type CgiSource = { query: string; href: string; cwd: string; root: string; pathInfo?: string; post?: CgiPost };
+type CgiSource = { query: string; href: string; cwd: string; root: string; pathInfo?: string; global?: boolean; post?: CgiPost };
 type PreviewFile = FileClick & { command?: CgiSource };
 type GatewayResult = { kind: 'gateway'; origin: string; url: string; location: string };
 type CgiTarget = {
@@ -109,7 +109,7 @@ const refresh = async (tab: Tab, visit: VisitState, force = false) => {
       if (post) {
         url = `${session.origin}${post.location}`;
       } else {
-        const path = encodeGatewayPath(gatewayPath(command.root, visit.file.path));
+        const path = gatewayUrlPath(command.root, visit.file.path, Boolean(command.global));
         const pathInfo = command.pathInfo ? encodeGatewayPath(command.pathInfo) : '';
         const query = command.query ? `?${command.query}` : '';
         const hashAt = command.href.indexOf('#');
@@ -267,7 +267,7 @@ const sameFragmentNavigation = (left?: PreviewFile, right?: PreviewFile) => Bool
   left && right && left.path === right.path && machineKey(left.machine) === machineKey(right.machine)
   && left.command && right.command && left.command.query === right.command.query
   && left.command.cwd === right.command.cwd && left.command.root === right.command.root
-  && left.command.pathInfo === right.command.pathInfo
+  && left.command.global === right.command.global && left.command.pathInfo === right.command.pathInfo
   && left.command.post && right.command.post
   && left.command.post.enctype === right.command.post.enctype
   && sameFields(left.command.post.fields, right.command.post.fields)
@@ -279,6 +279,7 @@ const sameCommand = (left?: CgiSource, right?: CgiSource) => Boolean(left && rig
   && left!.href === right!.href
   && left!.cwd === right!.cwd
   && left!.root === right!.root
+  && left!.global === right!.global
   && left!.pathInfo === right!.pathInfo
   && samePost(left!.post, right!.post);
 
@@ -326,6 +327,11 @@ const splitGatewayScriptPath = (decoded: string) => {
   return { path: decoded, pathInfo: '' };
 };
 
+const splitCommandPath = (rawPath: string) => {
+  const split = splitGatewayScriptPath(decodePath(rawPath));
+  return { ...split, global: split.path === gatewayGlobalPrefix || split.path.startsWith(`${gatewayGlobalPrefix}/`) };
+};
+
 function gatewayLocationFile(machine: FileClick['machine'], cwd: string, root: string, location: string, post?: CgiPost,
   resolved?: { filePath: string; pathInfo?: string }): PreviewFile {
   const hashAt = location.indexOf('#');
@@ -334,29 +340,37 @@ function gatewayLocationFile(machine: FileClick['machine'], cwd: string, root: s
   const queryAt = beforeHash.indexOf('?');
   const rawPath = queryAt >= 0 ? beforeHash.slice(0, queryAt) : beforeHash;
   const query = queryAt >= 0 ? beforeHash.slice(queryAt + 1) : '';
-  const decoded = decodePath(rawPath || '/');
+  const split = splitCommandPath(rawPath || '/');
+  const global = split.global;
   let path: string;
   let pathInfo: string;
   if (resolved) {
     path = resolved.filePath;
     pathInfo = resolved.pathInfo ?? '';
   } else {
-    const split = splitGatewayScriptPath(decoded);
     pathInfo = split.pathInfo;
-    const relative = split.path.startsWith('/@@') ? `/${split.path.slice(2)}` : split.path;
-    path = resolveWithin(root, relative.replace(/^\/+/, ''));
+    if (global) {
+      path = resolveInDirectory('/', split.path.slice(gatewayGlobalPrefix.length) || '/');
+    } else {
+      const relative = split.path.startsWith('/@@') ? `/${split.path.slice(2)}` : split.path;
+      path = resolveWithin(root, relative.replace(/^\/+/, ''));
+    }
   }
   const base = cwd === '/' ? '/' : cwd.replace(/\/$/, '');
   const inside = base === '/' ? path !== '/' : path === base || path.startsWith(`${base}/`);
   const relative = (base === '/' ? path : path.slice(base.length)).replace(/^\/+/, '');
-  const hrefPath = inside && relative
-    ? relative.split('/').map(encodeURIComponent).join('/')
-    : path.split('/').map(encodeURIComponent).join('/');
+  const hrefPath = global
+    ? gatewayUrlPath(root, path, true)
+    : inside && relative
+      ? encodeGatewayPath(relative)
+      : encodeGatewayPath(path);
   const suffix = pathInfo ? encodeGatewayPath(pathInfo) : '';
   const href = `cgi://${hrefPath}${suffix}${query ? `?${query}` : ''}${hash}`;
   return {
     type: 'file', machine, path,
-    command: { query, href, cwd, root, ...(pathInfo ? { pathInfo } : {}), ...(post ? { post } : {}) },
+    command: {
+      query, href, cwd, root, ...(global ? { global: true } : {}), ...(pathInfo ? { pathInfo } : {}), ...(post ? { post } : {}),
+    },
   };
 }
 
@@ -376,6 +390,7 @@ function completeCgi(tab: Tab, visit: VisitState, target: CgiTarget, location: s
   const file = gatewayLocationFile(target.machine, target.cwd, target.root, finalPath, post,
     filePath ? { filePath, pathInfo } : undefined);
   if (visit.file.command?.href !== file.command?.href || visit.file.path !== file.path
+    || visit.file.command?.global !== file.command?.global
     || visit.file.command?.pathInfo !== file.command?.pathInfo || !samePost(visit.file.command?.post, file.command?.post)) {
     const previousFile = visit.file;
     const changedPath = previousFile.path !== file.path;
@@ -453,7 +468,7 @@ function submitCgiForm(tab: Tab, visit: VisitState, target: CgiTarget, location:
   const query = baseFile.command?.query ? `?${baseFile.command.query}` : '';
   const hashAt = location.indexOf('#');
   const hash = hashAt >= 0 ? location.slice(hashAt) : '';
-  const urlPath = encodeGatewayPath(gatewayPath(target.root, baseFile.path))
+  const urlPath = gatewayUrlPath(target.root, baseFile.path, Boolean(baseFile.command?.global))
     + (baseFile.command?.pathInfo ? encodeGatewayPath(baseFile.command.pathInfo) : '');
   const post: CgiPost = { location: `${urlPath}${query}${hash}`, enctype, fields };
   const file: PreviewFile = { ...baseFile, command: { ...baseFile.command!, post } };
@@ -688,12 +703,14 @@ async function commandTarget(tab: Tab, href: string,
     context.notify.error('命令路径为空');
     return undefined;
   }
-  const split = splitGatewayScriptPath(decodePath(rawPath));
-  const path = resolveInDirectory(cwd, split.path);
-  if ((!from || from.allowOutside) && !pathInsideDirectory(root, path)) root = outsideGatewayRoot(path);
+  const split = splitCommandPath(rawPath);
+  const path = split.global
+    ? resolveInDirectory('/', split.path.slice(gatewayGlobalPrefix.length) || '/')
+    : resolveInDirectory(cwd, split.path);
+  if (!split.global && (!from || from.allowOutside) && !pathInsideDirectory(root, path)) root = outsideGatewayRoot(path);
   const target: PreviewFile = {
     type: 'file', machine, path,
-    command: { query, href, cwd, root, ...(split.pathInfo ? { pathInfo: split.pathInfo } : {}) },
+    command: { query, href, cwd, root, ...(split.global ? { global: true } : {}), ...(split.pathInfo ? { pathInfo: split.pathInfo } : {}) },
   };
   return target;
 }
@@ -765,7 +782,7 @@ const follow = async (tab: Tab, href: string, from?: CgiTarget) => {
   }
   if (/^cgi:\/\//i.test(href)) {
     const target = await commandTarget(tab, href, from);
-    if (target && from && !pathInsideDirectory(from.root, target.path)) {
+    if (target && from && !target.command?.global && !pathInsideDirectory(from.root, target.path)) {
       context.notify.error('路径超出工作区范围');
       return;
     }
@@ -820,14 +837,19 @@ const receiveUri = async (click: UriClick) => {
     if (!root) { context.notify.error((error as Error).message); return; }
   }
   const cwd = click.cwd ?? root!;
-  const split = splitGatewayScriptPath(decodePath(rawPath));
-  const path = resolveInDirectory(cwd, split.path);
-  if (!pathInsideDirectory(root!, path)) root = outsideGatewayRoot(path);
+  const split = splitCommandPath(rawPath);
+  const path = split.global
+    ? resolveInDirectory('/', split.path.slice(gatewayGlobalPrefix.length) || '/')
+    : resolveInDirectory(cwd, split.path);
+  if (!split.global && !pathInsideDirectory(root!, path)) root = outsideGatewayRoot(path);
   const file: PreviewFile = {
     type: 'file',
     machine: click.machine,
     path,
-    command: { query: at >= 0 ? after.slice(at + 1) : '', href: click.uri, cwd, root: root!, ...(split.pathInfo ? { pathInfo: split.pathInfo } : {}) },
+    command: {
+      query: at >= 0 ? after.slice(at + 1) : '', href: click.uri, cwd, root: root!,
+      ...(split.global ? { global: true } : {}), ...(split.pathInfo ? { pathInfo: split.pathInfo } : {}),
+    },
   };
   const tab = tabs.get(key);
   if (tab) navigate(tab, file);

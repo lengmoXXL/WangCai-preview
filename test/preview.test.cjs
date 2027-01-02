@@ -534,6 +534,149 @@ test('an outside CGI file exposes neither temp siblings nor hidden-file siblings
   }
 }));
 
+test('a command page follows relative and machine-root global links', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-global', lists, async ({ home, page, errors }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  const other = join(scripts, 'other.sh');
+  writeFileSync(other, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Other %s</h1>' \"$QUERY_STRING\"",
+    '',
+  ].join('\n'));
+  chmodSync(other, 0o755);
+  const globalDir = mkdtempSync(join(tmpdir(), 'wangcai-preview-global-'));
+  const globalScript = join(globalDir, 'global.sh');
+  const globalOther = join(globalDir, 'global-other.sh');
+  const globalPost = join(globalDir, 'global-post.sh');
+  const writeScript = (file, lines) => {
+    writeFileSync(file, lines.join('\n'));
+    chmodSync(file, 0o755);
+  };
+  try {
+    writeFileSync(join(globalDir, 'global.png'), png);
+    writeScript(globalOther, [
+      '#!/bin/sh',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      "printf '<h1>Global other %s</h1><p id=\"script\">%s</p>' \"$QUERY_STRING\" \"$SCRIPT_NAME\"",
+      '',
+    ]);
+    writeScript(globalPost, [
+      '#!/bin/sh',
+      'body=$(cat)',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      "printf '<h1>Global post %s</h1><pre id=\"post-body\">%s</pre>' \"$REQUEST_METHOD\" \"$body\"",
+      '',
+    ]);
+    writeScript(globalScript, [
+      '#!/bin/sh',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      'cat <<HTML',
+      '<!doctype html><html><body>',
+      '<h1>Global result $QUERY_STRING</h1>',
+      '<p id="script">$SCRIPT_NAME</p>',
+      '<a id="global-relative" href="global-other.sh?from=global">Global relative</a>',
+      '<a id="self" href="$SCRIPT_NAME?from=self">Self</a>',
+      `<a id="back-global" href="$CGI_GLOBAL_PREFIX${other}?from=globalback">Other</a>`,
+      '<form method="post" action="global-post.sh?mode=g"><input name="field" value="global"><button id="global-post">Global Post</button></form>',
+      '</body></html>',
+      'HTML',
+      '',
+    ]);
+    writeScript(join(scripts, 'prefix.sh'), [
+      '#!/bin/sh',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      'cat <<HTML',
+      '<!doctype html><html><body>',
+      '<h1>Global home</h1>',
+      '<p id="prefix">$CGI_GLOBAL_PREFIX</p>',
+      '<a id="relative" href="other.sh?from=relative">Relative</a>',
+      `<a id="global" href="$CGI_GLOBAL_PREFIX${globalScript}?from=prefix">Global</a>`,
+      `<img id="global-image" src="$CGI_GLOBAL_PREFIX${globalDir}/global.png">`,
+      `<img id="file-image" src="file://${globalDir}/global.png">`,
+      '</body></html>',
+      'HTML',
+      '',
+    ]);
+    await openPreview(page);
+    const address = panel(page).locator('.preview-path');
+    const openPrefix = async () => {
+      await address.fill('cgi://scripts/prefix.sh');
+      await address.press('Enter');
+      const frame = panel(page).locator('.preview-frame').contentFrame();
+      await frame.getByRole('heading', { name: 'Global home' }).waitFor();
+      return frame;
+    };
+    let frame = await openPrefix();
+    assert.equal(await frame.locator('#prefix').innerText(), '/@global');
+    await until(async () => (await frame.locator('#global-image').evaluate((element) => element.naturalWidth).catch(() => 0)) === 1);
+    await until(async () => (await frame.locator('#file-image').evaluate((element) => element.naturalWidth).catch(() => 0)) === 1);
+    await frame.locator('#relative').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Other from=relative' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?from=relative');
+    frame = await openPrefix();
+    await frame.locator('#global').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=prefix' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi:///@global${globalScript}?from=prefix`);
+    assert.equal(await frame.locator('#script').innerText(), `/@global${globalScript}`);
+    const globalUrl = await address.inputValue();
+    await panel(page).getByRole('button', { name: '刷新' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=prefix' }).waitFor();
+    await until(async () => (await frame.locator('#script').innerText()) === `/@global${globalScript}`);
+    await address.fill(globalUrl);
+    await address.press('Enter');
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=prefix' }).waitFor();
+    await until(async () => (await frame.locator('#script').innerText()) === `/@global${globalScript}`);
+    await until(async () => (await address.inputValue()) === globalUrl);
+    await frame.locator('#global-relative').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global other from=global' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi:///@global${globalOther}?from=global`);
+    assert.equal(await frame.locator('#script').innerText(), `/@global${globalOther}`);
+    await panel(page).getByRole('button', { name: '后退' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=prefix' }).waitFor();
+    await until(async () => (await address.inputValue()) === globalUrl);
+    assert.equal(await frame.locator('#script').innerText(), `/@global${globalScript}`);
+    await panel(page).getByRole('button', { name: '前进' }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global other from=global' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi:///@global${globalOther}?from=global`);
+    frame = await openPrefix();
+    await frame.locator('#global').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=prefix' }).waitFor();
+    await frame.locator('#self').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=self' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi:///@global${globalScript}?from=self`);
+    frame = await openPrefix();
+    await frame.locator('#global').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=prefix' }).waitFor();
+    await frame.locator('#global-post').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global post POST' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi:///@global${globalPost}?mode=g`);
+    assert.match(await frame.locator('#post-body').innerText(), /field=global/);
+    frame = await openPrefix();
+    await frame.locator('#global').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Global result from=prefix' }).waitFor();
+    await frame.locator('#back-global').click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Other from=globalback' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi:///@global${other}?from=globalback`);
+    assert.deepEqual(errors, []);
+  } finally {
+    rmSync(globalDir, { recursive: true, force: true });
+  }
+}));
+
 test('a command page externalizes cross-host and target GETs and rejects their POSTs', { timeout: 180000 }, () => withHome('wangcai-preview-cgi-external', lists, async ({ home, open }) => {
   const scripts = join(home, 'scripts');
   mkdirSync(scripts);

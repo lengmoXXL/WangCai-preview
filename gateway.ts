@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { posix } from 'node:path';
 import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
 import type { MachineConnection, Process } from '@lengmoxxl/sdk';
-import { encodeGatewayPath, gatewayAbsPrefix, gatewayPath, htmlPrologueEnd, machineKey, unescapeHtml, type FileClick } from './shared';
+import { gatewayAbsPrefix, gatewayGlobalPrefix, gatewayUrlPath, htmlPrologueEnd, machineKey, unescapeHtml, type FileClick } from './shared';
 
 export type GatewaySession = {
   token: string; machine: FileClick['machine']; cwd: string; root: string; origin?: string;
@@ -271,8 +271,6 @@ const resolveInDirectory = (baseDir: string, written: string) => {
 const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (char) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!
 ));
-
-const gatewayUrlPath = (root: string, filePath: string) => encodeGatewayPath(gatewayPath(root, filePath));
 
 const decodeContentEncoding = (encoding: string, body: Buffer) => {
   const codings = encoding.split(',').map((part) => part.trim().toLowerCase()).filter((part) => part && part !== 'identity');
@@ -719,6 +717,10 @@ const gatewaySessionRoot = (root: string) => root === '/' ? '/' : root.replace(/
 const workspaceUrlPath = (decoded: string) => decoded.startsWith('/@@') ? `/${decoded.slice(2)}` : decoded;
 
 const gatewayFilePath = (session: GatewaySession, decoded: string) => {
+  if (decoded === gatewayGlobalPrefix) return '/';
+  if (decoded.startsWith(`${gatewayGlobalPrefix}/`)) {
+    return posix.resolve('/', `.${decoded.slice(gatewayGlobalPrefix.length)}`);
+  }
   if (decoded === gatewayAbsPrefix || decoded.startsWith(`${gatewayAbsPrefix}/`)) return undefined;
   const root = gatewaySessionRoot(session.root);
   const relative = workspaceUrlPath(decoded);
@@ -734,8 +736,16 @@ const resolveTarget = (session: GatewaySession, pathname: string) => {
   return { filePath, scriptName: decoded.startsWith('/') ? decoded : `/${decoded}`, pathInfo: '' };
 };
 
+// Normalize traversal within the mounted root so a global URL cannot lose its prefix and resolve in the workspace.
+const normalizedScriptPath = (pathname: string) => {
+  const decoded = decodePath(pathname);
+  if (decoded !== gatewayGlobalPrefix && !decoded.startsWith(`${gatewayGlobalPrefix}/`)) return posix.normalize(decoded);
+  const resolved = posix.resolve('/', `.${decoded.slice(gatewayGlobalPrefix.length)}`);
+  return resolved === '/' ? gatewayGlobalPrefix : `${gatewayGlobalPrefix}${resolved}`;
+};
+
 const scriptCandidates = (session: GatewaySession, pathname: string) => {
-  const decoded = posix.normalize(decodePath(pathname));
+  const decoded = normalizedScriptPath(pathname);
   const candidates: Array<{ filePath: string; scriptName: string; pathInfo: string }> = [];
   if (decoded === '/' && gatewayScriptExtensions.test(session.root)) {
     const filePath = gatewayFilePath(session, decoded);
@@ -775,7 +785,9 @@ const buildCgiEnv = (session: GatewaySession, request: IncomingMessage, url: URL
     SCRIPT_NAME: target.scriptName,
     SCRIPT_FILENAME: target.filePath,
     PATH_INFO: target.pathInfo,
-    DOCUMENT_ROOT: gatewaySessionRoot(session.root),
+    DOCUMENT_ROOT: target.scriptName === gatewayGlobalPrefix || target.scriptName.startsWith(`${gatewayGlobalPrefix}/`)
+      ? '/' : gatewaySessionRoot(session.root),
+    CGI_GLOBAL_PREFIX: gatewayGlobalPrefix,
     SERVER_PROTOCOL: `HTTP/${request.httpVersion}`,
     SERVER_NAME: (request.headers.host ?? '').replace(/:\d+$/, ''),
     SERVER_PORT: request.socket.localPort ? String(request.socket.localPort) : '0',

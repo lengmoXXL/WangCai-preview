@@ -49,15 +49,23 @@ export const unescapeHtml = (text: string) => text.replace(
 // both reach the same remote file. A workspace path starting with /@ is escaped so it cannot collide with the
 // gateway's own prefix.
 export const gatewayAbsPrefix = '/@abs';
+export const gatewayGlobalPrefix = '/@global';
+export const gatewayGlobalPath = (path: string) => `${gatewayGlobalPrefix}${path}`;
 export const gatewayPath = (root: string, path: string) => {
   const base = root === '/' ? '/' : root.replace(/\/+$/, '');
   if (base === '/' ? path.startsWith('/') : path === base || path.startsWith(`${base}/`)) {
     const relative = base === '/' ? path : path.slice(base.length) || '/';
     return relative.startsWith('/@') ? `/@${relative.slice(1)}` : relative;
   }
-  return `${gatewayAbsPrefix}${path}`;
+  return gatewayGlobalPath(path);
 };
 export const encodeGatewayPath = (path: string) => path.split('/').map((part) => encodeURIComponent(part).replace(/'/g, '%27')).join('/');
+export const gatewayUrlPath = (root: string, path: string, global = false) => {
+  const urlPath = global ? gatewayGlobalPath(path) : gatewayPath(root, path);
+  return urlPath === gatewayGlobalPrefix || urlPath.startsWith(`${gatewayGlobalPrefix}/`)
+    ? `${gatewayGlobalPrefix}${encodeGatewayPath(urlPath.slice(gatewayGlobalPrefix.length))}`
+    : encodeGatewayPath(urlPath);
+};
 
 export const resolveInDirectory = (baseDir: string, written: string) => {
   const from = written.startsWith('/') ? '' : `${baseDir.replace(/\/$/, '')}/`;

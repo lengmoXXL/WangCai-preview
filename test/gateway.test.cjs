@@ -175,7 +175,17 @@ test('one loopback gateway serves isolated sessions, CGI env, root paths, static
   mkdirSync(join(first, 'dir.sh'), { recursive: true });
   mkdirSync(join(second, 'assets'), { recursive: true });
   writeFileSync(join(first, 'assets/data.txt'), 'first-data');
+  writeFileSync(join(second, 'assets/data.txt'), 'second-data');
   writeFileSync(join(first, 'a&b.png'), 'entity-data');
+  writeFileSync(join(first, 'global-page.html'), `<!doctype html><html><head></head><body><img src="file://${join(second, 'assets/data.txt')}"></body></html>`);
+  const envScript = [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/plain; charset=utf-8\\n\\n'",
+    "printf '%s|%s|%s|%s|%s' \"$SCRIPT_NAME\" \"$SCRIPT_FILENAME\" \"$DOCUMENT_ROOT\" \"$CGI_GLOBAL_PREFIX\" \"$QUERY_STRING\"",
+    '',
+  ].join('\n');
+  script(join(first, 'global-env.sh'), envScript);
+  script(join(second, 'global-env.sh'), envScript);
   writeFileSync(join(first, 'quote\'file.txt'), 'quote-data');
   writeFileSync(join(first, 'literal&amp;.txt'), 'literal-entity-data');
   writeFileSync(join(first, 'a,b.png'), 'comma-data');
@@ -419,6 +429,20 @@ test('one loopback gateway serves isolated sessions, CGI env, root paths, static
   assert.match(staticDocument.text, /<pre class="preview-text">first-data<\/pre>/);
   assert.match(staticDocument.text, /__wangcai\/runtime\.js/);
 
+  const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
+  const globalEnv = await request(port, auth.hostname.split('.')[0], `/@global${encodePath(join(first, 'global-env.sh'))}?x=1`, { destination: 'fetch' });
+  assert.equal(globalEnv.status, 200);
+  assert.equal(globalEnv.text, `/@global${join(first, 'global-env.sh')}|${join(first, 'global-env.sh')}|/|/@global|x=1`);
+  const globalStatic = await request(port, auth.hostname.split('.')[0], `/@global${encodePath(join(first, 'assets/data.txt'))}`, { destination: 'fetch' });
+  assert.equal(globalStatic.text, 'first-data');
+  const outsideStatic = await request(port, auth.hostname.split('.')[0], `/@global${encodePath(join(second, 'assets/data.txt'))}`, { destination: 'fetch' });
+  assert.equal(outsideStatic.text, 'second-data');
+  const outsideScript = await request(port, auth.hostname.split('.')[0], `/@global/..%2f${encodePath(join(second, 'global-env.sh')).replace(/^%2F/i, '')}?x=1`, { destination: 'fetch' });
+  assert.equal(outsideScript.status, 200);
+  assert.equal(outsideScript.text, `/@global${join(second, 'global-env.sh')}|${join(second, 'global-env.sh')}|/|/@global|x=1`);
+  const globalPage = await request(port, auth.hostname.split('.')[0], `/@global${encodePath(join(first, 'global-page.html'))}`);
+  assert.match(globalPage.text, new RegExp(`<img src="/@global${join(second, 'assets/data.txt').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}">`));
+  assert.match(globalPage.text, /__wangcai\/runtime\.js/);
   const info = await request(port, auth.hostname.split('.')[0], '/info.sh/extra/path?x=1&y=2', {
     destination: 'fetch', headers: { 'x-test': 'header-value' },
   });
