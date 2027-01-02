@@ -67,6 +67,12 @@ export const gatewayUrlPath = (root: string, path: string, global = false) => {
     : encodeGatewayPath(urlPath);
 };
 
+// A malformed percent-escape cannot name a different path; keep the raw text as written.
+export const decodePath = (path: string) => {
+  try { return decodeURIComponent(path); }
+  catch { return path; }
+};
+
 export const resolveInDirectory = (baseDir: string, written: string) => {
   const from = written.startsWith('/') ? '' : `${baseDir.replace(/\/$/, '')}/`;
   const steps: string[] = [];

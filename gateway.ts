@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { posix } from 'node:path';
 import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
 import type { MachineConnection, Process } from '@lengmoxxl/sdk';
-import { gatewayAbsPrefix, gatewayGlobalPrefix, gatewayUrlPath, htmlPrologueEnd, machineKey, unescapeHtml, type FileClick } from './shared';
+import { decodePath, gatewayAbsPrefix, gatewayGlobalPrefix, gatewayUrlPath, htmlPrologueEnd, machineKey, resolveInDirectory, unescapeHtml, type FileClick } from './shared';
 
 export type GatewaySession = {
   token: string; machine: FileClick['machine']; cwd: string; root: string; origin?: string;
@@ -29,7 +29,8 @@ const gatewayContentTypes: Record<string, string> = {
 };
 
 const runtimePath = '/__wangcai/runtime.js';
-const worstCaseBody = 15 * 1024 * 1024;
+// Largest request body buffered for a CGI request before it is rejected.
+const maxRequestBodyBytes = 15 * 1024 * 1024;
 const maxHeaderBytes = 64 * 1024;
 const maxStderrBytes = 64 * 1024;
 const maxBufferedBytes = 64 * 1024 * 1024;
@@ -252,21 +253,6 @@ const runtimeScript = `(() => {
     send(action);
   };
 })();`;
-
-const decodePath = (path: string) => {
-  try { return decodeURIComponent(path); } catch { return path; }
-};
-
-const resolveInDirectory = (baseDir: string, written: string) => {
-  const from = written.startsWith('/') ? '' : `${baseDir.replace(/\/$/, '')}/`;
-  const steps: string[] = [];
-  for (const part of `${from}${written}`.split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') steps.pop();
-    else steps.push(part);
-  }
-  return `/${steps.join('/')}`;
-};
 
 const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (char) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!
@@ -576,7 +562,7 @@ const rewriteGatewayTag = (tag: string, session: GatewaySession) => {
 
 const sessionOrigin = (session: GatewaySession) => session.origin ?? `http://${session.token}.localhost`;
 const runtimeTag = (session: GatewaySession, redirectStatus?: number, filePath?: string, pathInfo?: string) =>
-  `<script src="${sessionOrigin(session)}${runtimePath}" data-wangcai-token="${session.token}"${redirectStatus ? ` data-wangcai-redirect="${redirectStatus}"` : ''}${filePath ? ` data-wangcai-file="${escapeHtml(filePath)}"` : ''}${pathInfo ? ` data-wangcai-path-info="${escapeHtml(pathInfo)}"` : ''}></script>`;
+  `<script src="${sessionOrigin(session)}${runtimePath}"${redirectStatus ? ` data-wangcai-redirect="${redirectStatus}"` : ''}${filePath ? ` data-wangcai-file="${escapeHtml(filePath)}"` : ''}${pathInfo ? ` data-wangcai-path-info="${escapeHtml(pathInfo)}"` : ''}></script>`;
 
 const transformHtmlPart = (html: string, session: GatewaySession) => {
   const tokens = /<!--[\s\S]*?-->|<(script|style|textarea|title|xmp|iframe|noembed|noframes|noscript|template)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/\1\s*>|<\/body\s*>|<\/html\s*>|<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
@@ -710,7 +696,7 @@ const renderGatewayAsset = (session: GatewaySession, contentType: string, body: 
   return renderGatewayText(text ? text() : body.toString('utf8'), session, redirectStatus, filePath, pathInfo);
 };
 
-const errorDocument = (token: string, message: string) => `<!doctype html><html data-wangcai-cgi-error="${escapeHtml(message)}"><head><meta charset="utf-8"><title>CGI 错误</title><style>${gatewayDocumentStyle}</style></head><body><pre class="preview-error">${escapeHtml(message)}</pre><script src="${runtimePath}" data-wangcai-token="${escapeHtml(token)}"></script></body></html>`;
+const errorDocument = (message: string) => `<!doctype html><html data-wangcai-cgi-error="${escapeHtml(message)}"><head><meta charset="utf-8"><title>CGI 错误</title><style>${gatewayDocumentStyle}</style></head><body><pre class="preview-error">${escapeHtml(message)}</pre><script src="${runtimePath}"></script></body></html>`;
 
 const gatewaySessionRoot = (root: string) => root === '/' ? '/' : root.replace(/\/+$/, '') || '/';
 
@@ -771,7 +757,7 @@ const readRequestBody = async (request: IncomingMessage) => {
   for await (const chunk of request) {
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     length += data.length;
-    if (length > worstCaseBody) throw new Error('Request body too large');
+    if (length > maxRequestBodyBytes) throw new Error('Request body too large');
     chunks.push(data);
   }
   return Buffer.concat(chunks);
@@ -810,8 +796,8 @@ export function createGateway(deps: GatewayDeps) {
   const activeStops = new Set<() => Promise<void>>();
   let closed = false;
 
-  const sendErrorDocument = (session: GatewaySession, response: ServerResponse, status: number, message: string) => {
-    const body = Buffer.from(errorDocument(session.token, message), 'utf8');
+  const sendErrorDocument = (response: ServerResponse, status: number, message: string) => {
+    const body = Buffer.from(errorDocument(message), 'utf8');
     response.statusCode = status;
     gatewayHeaders(response, [['Content-Type', 'text/html; charset=utf-8'], ['Content-Length', String(body.byteLength)]]);
     response.end(body);
@@ -829,7 +815,7 @@ export function createGateway(deps: GatewayDeps) {
   };
   const sendDocumentError = (request: IncomingMessage, response: ServerResponse, status: number, message: string) => {
     if (!isDocumentRequest(request)) { sendText(response, status, message); return; }
-    const body = Buffer.from(errorDocument(requestToken(request), message), 'utf8');
+    const body = Buffer.from(errorDocument(message), 'utf8');
     response.statusCode = 200;
     gatewayHeaders(response, [['Content-Type', 'text/html; charset=utf-8'], ['Content-Length', String(body.byteLength)]]);
     response.end(request.method === 'HEAD' ? undefined : body);
@@ -839,7 +825,10 @@ export function createGateway(deps: GatewayDeps) {
     const charset = /;\s*charset\s*=\s*"?([^";\s]+)"?/i.exec(contentType)?.[1];
     if (!charset || /^utf-?8$/i.test(charset)) return body.toString('utf8');
     try { return new TextDecoder(charset).decode(body); }
-    catch { return body.toString('utf8'); }
+    catch (error) {
+      deps.log.warn(`Preview unsupported charset ${charset}: ${error instanceof Error ? error.message : String(error)}`);
+      return body.toString('utf8');
+    }
   };
   const utf8ContentType = (contentType: string) => {
     if (/;\s*charset\s*=/i.test(contentType)) return contentType.replace(/(;\s*charset\s*=\s*"?)[^";\s]+/i, '$1utf-8');
@@ -934,7 +923,10 @@ export function createGateway(deps: GatewayDeps) {
       let total = 0;
       for (let index = 0; ; index += 1) {
         const piece = await connection.subprocess.exec('dd', [`if=${path}`, 'bs=4194304', `skip=${index}`, 'count=1'], { cwd: '/' });
-        if (piece.code !== 0) throw error;
+        if (piece.code !== 0) {
+          const detail = Buffer.from(piece.stderr).toString('utf8').trim();
+          throw new Error(`读取静态文件失败：${detail || `dd 退出码 ${piece.code}`}`, { cause: error });
+        }
         const data = Buffer.from(piece.stdout);
         total += data.length;
         if (total > maxStaticFallbackBytes) throw new Error('File is too large');
@@ -992,7 +984,10 @@ export function createGateway(deps: GatewayDeps) {
       if (request.method === 'HEAD') response.end();
       else response.end(body);
     } catch (error) {
-      sendDocumentError(request, response, 404, error instanceof Error ? error.message : 'Not found');
+      const message = error instanceof Error ? error.message : String(error);
+      if (/ENOENT|No such file|not found/i.test(message)) sendDocumentError(request, response, 404, 'Not found');
+      else if (/too large/i.test(message)) sendDocumentError(request, response, 404, message);
+      else sendDocumentError(request, response, 502, message);
     }
   };
 
@@ -1036,7 +1031,9 @@ export function createGateway(deps: GatewayDeps) {
               if (processId) {
                 const id = processId;
                 processId = undefined;
-                await connection.subprocess.close(id).catch(() => {});
+                await connection.subprocess.close(id).catch((error) => {
+                  deps.log.warn(`Preview CGI process close ${id}: ${error instanceof Error ? error.message : String(error)}`);
+                });
                 continue;
               }
               if (temp) {
@@ -1100,7 +1097,7 @@ export function createGateway(deps: GatewayDeps) {
             if (response.headersSent) {
               if (!response.destroyed && !response.writableEnded) response.destroy();
             } else {
-              sendErrorDocument(session, response, errorStatus(request), failure);
+              sendErrorDocument(response, errorStatus(request), failure);
             }
             return;
           }
@@ -1248,7 +1245,7 @@ export function createGateway(deps: GatewayDeps) {
         finished = true;
         await cleanup();
         if (!response.headersSent && !response.destroyed && !response.writableEnded) {
-          sendErrorDocument(session, response, errorStatus(request), error instanceof Error ? error.message : String(error));
+          sendErrorDocument(response, errorStatus(request), error instanceof Error ? error.message : String(error));
         } else if (!response.destroyed && !response.writableEnded) {
           response.destroy();
         }

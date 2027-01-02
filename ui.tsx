@@ -6,7 +6,7 @@ import { columnFilteringFeature, createColumnHelper, createFilteredRowModel, tab
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { parseCsv, parseTsv, serializeCsv, type CsvDocument } from './csv';
-import { encodeGatewayPath, gatewayGlobalPrefix, gatewayUrlPath, htmlPrologueEnd, imageMime, kindOf, machineKey, noPreview, outsideGatewayRoot, pieceSize, resolveInDirectory, unescapeHtml, type FileClick, type Font, type Kind, type UriClick } from './shared';
+import { decodePath, encodeGatewayPath, gatewayGlobalPrefix, gatewayUrlPath, htmlPrologueEnd, imageMime, kindOf, machineKey, noPreview, outsideGatewayRoot, pieceSize, resolveInDirectory, unescapeHtml, type FileClick, type Font, type Kind, type UriClick } from './shared';
 import './style.css';
 
 let preview: { url: string; message: string };
@@ -26,9 +26,9 @@ type CgiTarget = {
   method?: 'GET' | 'POST';
   form?: CgiForm;
 };
-type Display = { file: PreviewFile; content?: string; kind: Kind | 'gateway'; revision?: number; gateway?: GatewayResult; target?: CgiTarget };
+type Display = { file: PreviewFile; content?: string; kind: Kind | 'gateway'; revision?: number; target?: CgiTarget };
 type Shown = {
-  file?: PreviewFile; address?: string; content?: string; kind?: Kind | 'gateway'; gateway?: GatewayResult;
+  file?: PreviewFile; address?: string; content?: string; kind?: Kind | 'gateway';
   failed?: boolean; loading?: boolean; revision?: number; retained?: Display;
 };
 type VisitState = {
@@ -229,7 +229,7 @@ const show = (tab: Tab, file: PreviewFile) => {
   if (previous?.result && 'content' in previous.result) {
     tab.display = { file: previous.file, content: previous.result.content, kind: previous.result.kind, revision: previous.revision };
   } else if (previous?.result && 'kind' in previous.result && previous.result.kind === 'gateway') {
-    tab.display = { file: previous.file, kind: 'gateway', revision: previous.revision, gateway: previous.result, target: previous.activeTarget };
+    tab.display = { file: previous.file, kind: 'gateway', revision: previous.revision, target: previous.activeTarget };
   } else if (previous && previous.holder === undefined && !previous.result) {
     tab.display = undefined;
   }
@@ -315,6 +315,7 @@ const pathFromUrl = (url: string) => {
     const parsed = new URL(url);
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
+    // A malformed URL cannot name a page path; keep the gateway root.
     return '/';
   }
 };
@@ -463,7 +464,7 @@ function submitCgiForm(tab: Tab, visit: VisitState, target: CgiTarget, location:
   if (tab.visit !== visit || !ownsCgi(tab, visit, target)) return;
   const baseFile = gatewayLocationFile(target.machine, target.cwd, target.root, location);
   if (visit.result && 'kind' in visit.result && visit.result.kind === 'gateway') {
-    tab.display = { file: visit.file, kind: 'gateway', revision: visit.revision, gateway: visit.result, target: visit.activeTarget };
+    tab.display = { file: visit.file, kind: 'gateway', revision: visit.revision, target: visit.activeTarget };
   }
   const query = baseFile.command?.query ? `?${baseFile.command.query}` : '';
   const hashAt = location.indexOf('#');
@@ -539,15 +540,6 @@ function adoptCgiNavigation(tab: Tab, visit: VisitState, target: CgiTarget, loca
   tab.visit = next;
   tab.paint();
   watch(holder, file, () => {});
-}
-
-function decodePath(path: string) {
-  try {
-    return decodeURIComponent(path);
-  } catch {
-    // A name the browser cannot decode is taken as it was written, which is what the file is called.
-    return path;
-  }
 }
 
 function resolveWithin(baseDir: string, written: string) {
@@ -790,20 +782,25 @@ const follow = async (tab: Tab, href: string, from?: CgiTarget) => {
     return;
   }
   let path: string | undefined;
-  const boundary = from?.root ?? page.command?.root ?? await workspaceCwd(tab);
+  const boundary = from?.root ?? page.command?.root;
   if (/^file:\/\//i.test(href)) {
-    if (!boundary || tab.visit !== source) return;
-    path = filePathFromHref(href, boundary);
+    const base = boundary ?? await workspaceCwd(tab);
+    if (!base || tab.visit !== source) return;
+    path = filePathFromHref(href, base);
+    if (path && !pathInsideDirectory(base, path)) {
+      context.notify.error('路径超出工作区范围');
+      return;
+    }
   } else if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
     return;
   } else {
     path = linkPath(href, page);
+    if (path && boundary && !pathInsideDirectory(boundary, path)) {
+      context.notify.error('路径超出工作区范围');
+      return;
+    }
   }
   if (!path || tab.visit !== source) return;
-  if (boundary && (from || page.command || /^file:\/\//i.test(href)) && !pathInsideDirectory(boundary, path)) {
-    context.notify.error('路径超出工作区范围');
-    return;
-  }
   const file: PreviewFile = { type: 'file', machine: from?.machine ?? page.machine, path };
   if (kindOf(path) !== 'other') {
     navigateFromCgi(tab, source, file);
@@ -835,6 +832,7 @@ const receiveUri = async (click: UriClick) => {
   try { root = await context.ui.request<string>('workspace-cwd', { workspaceId: key || activeWorkspaceId }); }
   catch (error) {
     if (!root) { context.notify.error((error as Error).message); return; }
+    context.log.warn(`Preview workspace cwd: ${(error as Error).message}`);
   }
   const cwd = click.cwd ?? root!;
   const split = splitCommandPath(rawPath);
@@ -884,7 +882,6 @@ export function open(scope: UiContext, record?: TabRecord) {
         shown.kind = result.kind;
       } else if (result && 'kind' in result && result.kind === 'gateway') {
         shown.kind = 'gateway';
-        shown.gateway = { kind: 'gateway', origin: result.origin, url: result.url, location: result.location };
       } else if (result && 'failed' in result) {
         shown.failed = true;
       }
@@ -897,7 +894,11 @@ export function open(scope: UiContext, record?: TabRecord) {
         onCgiSubmit={(target, location, enctype, fields) => { if (visit) submitCgiForm(view, visit, target, location, enctype, fields); }}
         onCgiLost={(target) => { if (visit) loseCgi(view, visit, target); }}
         onCgiOpen={(target, href) => { if (visit && view.visit === visit && ownsCgi(view, visit, target)) void follow(view, href, target); }}
-        onCgiExternal={(href) => void context.host.open(href).catch((error: Error) => context.notify.error(error.message))}
+        onCgiExternal={(target, href) => {
+          if (visit && view.visit === visit && ownsCgi(view, visit, target)) {
+            void context.host.open(href).catch((error: Error) => context.notify.error(error.message));
+          }
+        }}
         back={view.index > 0 ? () => step(view, -1) : undefined}
         forward={view.history[view.index + 1] ? () => step(view, 1) : undefined}
         reload={view.visit?.holder ? () => reload(view) : undefined}
@@ -1008,7 +1009,10 @@ type CgiFrameState = {
 
 const gatewayToken = (origin: string) => {
   try { return new URL(origin).hostname.split('.')[0] ?? ''; }
-  catch { return ''; }
+  catch (error) {
+    context.log.warn(`Preview gateway origin ${origin}: ${(error as Error).message}`);
+    return '';
+  }
 };
 
 const submitHiddenForm = (target: string, action: string, enctype: string, fields: Array<[string, CgiFieldValue]>) => {
@@ -1047,7 +1051,7 @@ function CgiHost({ request, visible, onLoaded, onError, onNavigate, onNative, on
   onSubmit?: (target: CgiTarget, location: string, enctype: string, fields: Array<[string, CgiFieldValue]>) => void;
   onLost?: (target: CgiTarget) => void;
   onOpen?: (target: CgiTarget, href: string) => void;
-  onExternal?: (href: string) => void;
+  onExternal?: (target: CgiTarget, href: string) => void;
 }) {
   const [active, setActiveState] = useState<CgiFrameState>();
   const [pending, setPendingState] = useState<CgiFrameState>();
@@ -1256,7 +1260,7 @@ function CgiHost({ request, visible, onLoaded, onError, onNavigate, onNative, on
       }
       if (data.kind === 'external' && typeof data.href === 'string' && /^https?:\/\//i.test(data.href)
         && gestureInFrame()) {
-        callbacks.current.onExternal?.(data.href);
+        callbacks.current.onExternal?.(frame.target, data.href);
       }
     };
     addEventListener('message', onMessage);
@@ -1271,7 +1275,9 @@ function CgiHost({ request, visible, onLoaded, onError, onNavigate, onNative, on
       if (!submitted.current.has(frame.id)) return;
       try {
         if (frameEls.current.get(frame.id)?.contentWindow?.location.href === 'about:blank') return;
-      } catch {}
+      } catch {
+        // A cross-origin or detached frame cannot be probed; treat it as having navigated away from about:blank.
+      }
     }
     const loaded = { ...currentPending, loaded: true };
     setPending(loaded);
@@ -1314,7 +1320,7 @@ function Page({ shown, cgiRequest, onCgiLoaded, onCgiError, onCgiNavigate, onCgi
   onCgiSubmit?: (target: CgiTarget, location: string, enctype: string, fields: Array<[string, CgiFieldValue]>) => void;
   onCgiLost?: (target: CgiTarget) => void;
   onCgiOpen?: (target: CgiTarget, href: string) => void;
-  onCgiExternal?: (href: string) => void;
+  onCgiExternal?: (target: CgiTarget, href: string) => void;
   back?: () => void;
   forward?: () => void;
   reload?: () => void;
@@ -1653,6 +1659,8 @@ function CsvPage({ text, file, search, searchOpen, readOnly }: {
   docRef.current = doc;
   const readOnlyRef = useRef(Boolean(readOnly));
   readOnlyRef.current = Boolean(readOnly);
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
   const gridRef = useRef<HTMLDivElement>(null);
   const [saving, setSaving] = useState(false);
   const busy = useRef(false);
@@ -2440,8 +2448,8 @@ function CsvPage({ text, file, search, searchOpen, readOnly }: {
       return;
     }
     void context.ui.request<string>('paste').then((clipboard) => {
-      if (typeof clipboard === 'string') pasteCells(clipboard);
-    }).catch((problem) => context.notify.error((problem as Error).message));
+      if (alive.current && typeof clipboard === 'string') pasteCells(clipboard);
+    }).catch((problem) => { if (alive.current) context.notify.error((problem as Error).message); });
   };
   useEffect(() => {
     const copyEvent = (event: ClipboardEvent) => {
@@ -2465,8 +2473,8 @@ function CsvPage({ text, file, search, searchOpen, readOnly }: {
         return;
       }
       void context.ui.request<string>('paste').then((value) => {
-        if (typeof value === 'string' && value !== '') pasteCells(value);
-      }).catch((problem) => context.notify.error((problem as Error).message));
+        if (alive.current && typeof value === 'string' && value !== '') pasteCells(value);
+      }).catch((problem) => { if (alive.current) context.notify.error((problem as Error).message); });
     };
     document.addEventListener('copy', copyEvent);
     document.addEventListener('paste', pasteEvent);
@@ -2815,8 +2823,9 @@ const linkTracker = (token: string) => `(() => {
     const raw = anchor.getAttribute('href') ?? anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
     if (raw === null) return;
     const href = raw.trim();
-    if (href.startsWith('#')) return;
+    if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return;
     if (anchor.hasAttribute && anchor.hasAttribute('download')) return;
+    // Patching event hooks is best-effort; frozen hooks keep their normal behavior.
     const originalPrevent = event.preventDefault.bind(event);
     let pagePrevented = false;
     let guardPrevented = false;
@@ -2910,7 +2919,7 @@ const linkTracker = (token: string) => `(() => {
 })();`;
 // Reports the page's scroll position, keeps the preview shell's base font, and replaces the same frame's document when
 // the watched file changes.
-const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '') => `<script>(() => {
+const pageTracker = ({ x, y }: ScrollPosition, token: string) => `<script>(() => {
   const base = () => document.querySelector('style[data-wangcai-base]')
     ?? (document.head?.firstElementChild?.tagName === 'STYLE' ? document.head.firstElementChild : null);
   const report = () => window.parent.postMessage({ ${JSON.stringify(scrollMessage)}: { x: window.scrollX, y: window.scrollY } }, '*');
@@ -2922,7 +2931,7 @@ const pageTracker = ({ x, y }: ScrollPosition, followLinks: boolean, token = '')
     clearTimeout(idle.get(target));
     idle.set(target, setTimeout(() => target.removeAttribute('data-scrolling'), 5000));
   }, { capture: true, passive: true });
-  ${followLinks ? linkTracker(token) : ''}
+  ${linkTracker(token)}
   window.addEventListener('message', (event) => {
     const next = event.source === window.parent && event.data && event.data[${JSON.stringify(updateMessage)}];
     if (!next) return;
@@ -2995,7 +3004,7 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
     sentVersion.current = nextVersion;
     ready.current = false;
     arm();
-    target.postMessage({ [updateMessage]: insertTracker(next, pageTracker(scroll.current, true, token.current)) }, '*');
+    target.postMessage({ [updateMessage]: insertTracker(next, pageTracker(scroll.current, token.current)) }, '*');
   };
 
   useLayoutEffect(() => {
@@ -3027,7 +3036,7 @@ function HtmlFrame({ text, version, onLink }: { text: string; version: number; o
         sent.current = next;
         sentVersion.current = latestVersion.current;
         arm();
-        target.postMessage(insertTracker(next, pageTracker(scroll.current, true, token.current)), '*');
+        target.postMessage(insertTracker(next, pageTracker(scroll.current, token.current)), '*');
         return;
       }
       if (event.data?.[readyMessage]) {
