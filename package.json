@@ -12,12 +12,12 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "test": "node build.mjs && node --test test/*.test.cjs",
+    "test": "node build.mjs && node --test --test-concurrency=1 test/*.test.cjs",
     "typecheck": "tsc"
   },
   "devDependencies": {
     "@lengmoxxl/sdk": "^0.1.57",
-    "@lengmoxxl/wangcai-testkit": "^0.1.7",
+    "@lengmoxxl/wangcai-testkit": "^0.1.13",
     "@types/node": "^24.19.1",
     "@types/papaparse": "^5.5.3",
     "@types/react": "^19.0.0",
