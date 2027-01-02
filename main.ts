@@ -1,6 +1,6 @@
-import { posix } from 'node:path';
 import { workspaceAlias, type MachineConnection } from '@lengmoxxl/sdk';
 import type { MainContext } from '@lengmoxxl/sdk/channel';
+import { createGateway } from './gateway';
 import { machineKey, pieceSize, type FileClick } from './shared';
 
 // The font init.ts may set, which reaches the text this page draws. An HTML page is a document of Core's own, so it
@@ -29,6 +29,14 @@ export function activate(context: MainContext) {
     }
   };
 
+  const gateway = createGateway({
+    log: context.log,
+    withConnection: (machine, run) => withConnection(machine, (connection) => run(connection)),
+  });
+  const offCgiSession = context.ui.handle('cgi-session', ({ machine, cwd, root, workspace }: {
+    machine: FileClick['machine']; cwd: string; root: string; workspace?: string;
+  }) => gateway.session({ machine, cwd, root, workspace }));
+
   // The renderer keeps asking for the next piece until one comes back short.
   const offRead = context.ui.handle('read', ({ machine, path, index }: { machine: FileClick['machine']; path: string; index: number }) =>
     withConnection(machine, async (connection) => {
@@ -53,7 +61,7 @@ export function activate(context: MainContext) {
       path,
       ...(Array.isArray(related) ? related.filter((item): item is string => typeof item === 'string' && item.length > 0) : []),
     ])].sort();
-    const key = `${machineKey(machine)}|${JSON.stringify(targets)}`;
+    const key = JSON.stringify([machineKey(machine), targets]);
     // Commands can repeat a watch request with the same holder while it is still connecting.
     if (watchers.get(holder)?.key === key) return false;
     stopWatching(holder);
@@ -108,27 +116,6 @@ export function activate(context: MainContext) {
   const offWorkspaceCwd = context.ui.handle('workspace-cwd', ({ workspaceId }: { workspaceId?: string }) =>
     context.request<string>(workspaceAlias, 'cwd', { workspaceId }));
 
-  const offRun = context.ui.handle('run', ({ machine, path, query, cwd }: { machine: FileClick['machine']; path: string; query: string; cwd: string }) =>
-    withConnection(machine, async (connection) => {
-      const name = posix.relative(cwd, path);
-      const script = name && !name.startsWith('..') ? name : path.split('/').pop() ?? '';
-      const result = await connection.subprocess.exec(path, [], {
-        cwd,
-        env: {
-          GATEWAY_INTERFACE: 'CGI/1.1',
-          REQUEST_METHOD: 'GET',
-          QUERY_STRING: query,
-          SERVER_PROTOCOL: 'HTTP/1.1',
-          SCRIPT_NAME: `/${script}`,
-        },
-      });
-      return {
-        code: result.code,
-        stdout: Buffer.from(result.stdout).toString('utf8'),
-        stderr: Buffer.from(result.stderr).toString('utf8'),
-      };
-    }));
-
   let statusAsk = 0;
   const statusWaiters = new Map<number, { resolve: (file: FileClick | undefined) => void; timer: ReturnType<typeof setTimeout> }>();
   const offStatusReply = context.ui.handle('status-reply', ({ nonce, file }: { nonce?: unknown; file?: unknown }) => {
@@ -154,13 +141,17 @@ export function activate(context: MainContext) {
     offCopy();
     offPaste();
     offWorkspaceCwd();
-    offRun();
+    offCgiSession();
     offStatusReply();
     offStatus();
     for (const pending of statusWaiters.values()) { clearTimeout(pending.timer); pending.resolve(undefined); }
     statusWaiters.clear();
+    for (const holder of [...watchers.keys()]) stopWatching(holder);
     lifetime.abort();
-    for (const holder of watchers.keys()) stopWatching(holder);
-    for (const release of connections) release();
+    try {
+      await gateway.close();
+    } finally {
+      for (const release of [...connections]) release();
+    }
   };
 }

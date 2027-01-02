@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { until, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
@@ -110,6 +110,8 @@ test('a previewed page is rendered, and a file it cannot read says so', { timeou
 test('the address bar runs cgi:// files and follows cgi:// and file:// links', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi', lists, async ({ home, page, errors }) => {
   const scripts = join(home, 'scripts');
   mkdirSync(scripts);
+  mkdirSync(join(scripts, 'static.sh'));
+  writeFileSync(join(scripts, 'static.sh', 'asset.txt'), 'static-first');
   const gen = join(scripts, 'gen.sh');
   writeFileSync(gen, [
     '#!/bin/sh',
@@ -167,6 +169,7 @@ test('the address bar runs cgi:// files and follows cgi:// and file:// links', {
   chmodSync(flaky, 0o755);
   writeFileSync(join(home, 'pic.png'), png);
   writeFileSync(join(home, 'notes.md'), '# Notes\n\n[Run other](cgi://scripts/other.sh?from=md)\n');
+  writeFileSync(join(home, 'links.html'), '<!doctype html><html><body><h1>Links page</h1><a id="cancel" href="https://example.com" onclick="return false">Cancel link</a><a id="relative" href="other.html">Relative link</a><a id="cgi" href="cgi://scripts/other.sh?from=html">CGI link</a></body></html>');
   await openPreview(page);
   const address = panel(page).locator('.preview-path');
   await address.fill('cgi://scripts/gen.sh?abc=def&x=1');
@@ -242,17 +245,58 @@ test('the address bar runs cgi:// files and follows cgi:// and file:// links', {
   await frame.getByRole('heading', { name: 'Kept result' }).waitFor();
   await address.fill('cgi://scripts/markdown.sh');
   await address.press('Enter');
-  await panel(page).getByRole('heading', { name: 'Markdown result' }).waitFor();
-  await until(async () => (await panel(page).locator('.preview-markdown img').evaluate((element) => element.naturalWidth)) === 1);
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Markdown result' }).waitFor();
+  await until(async () => (await frame.locator('.preview-markdown img').evaluate((element) => element.naturalWidth)) === 1);
   await address.fill('cgi://scripts/text.sh');
   await address.press('Enter');
-  const plain = panel(page).locator('.preview-text');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  const plain = frame.locator('.preview-text');
   await plain.filter({ hasText: 'Plain result' }).waitFor();
   assert.equal((await plain.innerText()).trim(), 'Plain result');
   await address.fill('cgi://scripts/fail.sh');
   await address.press('Enter');
   await page.locator('.notification.error .notification-text').filter({ hasText: 'boom' }).waitFor();
-  assert.equal((await plain.innerText()).trim(), 'Plain result');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.locator('.preview-text').filter({ hasText: 'Plain result' }).waitFor();
+  await panel(page).locator('.preview-progress').waitFor({ state: 'hidden' });
+  await address.fill('cgi://scripts/other.sh/extra/path?from=info');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
+  assert.equal(await frame.locator('#script').innerText(), '/scripts/other.sh');
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh/extra/path?from=info');
+  await panel(page).getByRole('button', { name: '后退' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.locator('.preview-text').filter({ hasText: 'Plain result' }).waitFor();
+  await panel(page).getByRole('button', { name: '前进' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
+  await address.fill('cgi://scripts/static.sh/asset.txt');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.locator('.preview-text').filter({ hasText: 'static-first' }).waitFor();
+  writeFileSync(join(scripts, 'static.sh', 'asset.txt'), 'static-second');
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return (await current.locator('.preview-text').textContent().catch(() => '')).includes('static-second');
+  });
+  await address.fill(join(home, 'links.html'));
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Links page' }).waitFor();
+  await frame.locator('#cancel').click();
+  await page.waitForTimeout(150);
+  assert.equal(await address.inputValue(), join(home, 'links.html'));
+  assert.equal(await frame.getByRole('heading', { name: 'Links page' }).isVisible(), true);
+  await frame.locator('#relative').click();
+  await page.waitForTimeout(150);
+  assert.equal(await address.inputValue(), join(home, 'links.html'));
+  assert.equal(await frame.getByRole('heading', { name: 'Links page' }).isVisible(), true);
+  await frame.locator('#cgi').click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other result' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?from=html');
   assert.deepEqual(errors, []);
 }));
 
@@ -377,9 +421,9 @@ test('a command page follows standard CGI links and GET forms', { timeout: 18000
     frame = panel(page).locator('.preview-frame').contentFrame();
     await frame.getByRole('heading', { name: 'Home' }).waitFor();
     await frame.getByRole('button', { name: 'POST' }).click();
-    await page.waitForTimeout(300);
-    assert.equal(await address.inputValue(), 'cgi://scripts/standard.sh');
-    assert.equal(await frame.getByRole('heading', { name: 'Home' }).isVisible(), true);
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Home' }).waitFor();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/standard.sh?post=1');
     await frame.getByRole('button', { name: '覆盖方法提交' }).click();
     frame = panel(page).locator('.preview-frame').contentFrame();
     await frame.getByRole('heading', { name: 'Prefix prefix=method%2F' }).waitFor();
@@ -426,9 +470,546 @@ test('a command page follows standard CGI links and GET forms', { timeout: 18000
   }
 }));
 
+test('an outside CGI file exposes neither temp siblings nor hidden-file siblings', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-confine', lists, async ({ page, errors }) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'wangcai-preview-confine-'));
+  const hiddenDir = join(scratch, '.hidden-dir');
+  mkdirSync(hiddenDir);
+  const suffix = `${process.pid}-${Date.now()}`;
+  const tempScript = join(tmpdir(), `wangcai-preview-temp-${suffix}.sh`);
+  const tempSibling = join(tmpdir(), `wangcai-preview-temp-${suffix}-sibling.sh`);
+  const varTmp = '/private/var/tmp';
+  const varTmpScript = join(varTmp, `wangcai-preview-vartmp-${suffix}.sh`);
+  const varTmpSibling = join(varTmp, `wangcai-preview-vartmp-${suffix}-sibling.sh`);
+  const hasVarTmp = existsSync(varTmp);
+  const writeProbe = (file, title, target) => {
+    writeFileSync(file, [
+      '#!/bin/sh',
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      "cat <<'HTML'",
+      `<!doctype html><html><body><h1>${title}</h1><pre id="probe">loading</pre><script>`,
+      `fetch(${JSON.stringify(target)}).then(function (response) { return response.text().then(function (text) { document.getElementById("probe").textContent = response.status + ":" + text.slice(0, 24); }); });`,
+      '</script></body></html>',
+      'HTML',
+      '',
+    ].join('\n'));
+    chmodSync(file, 0o755);
+  };
+  try {
+    writeProbe(join(scratch, 'sibling.sh'), 'Hidden sibling exposed', 'n/a');
+    writeProbe(join(scratch, '.hidden.sh'), 'Hidden page', '/sibling.sh');
+    writeProbe(join(hiddenDir, 'sibling.sh'), 'Hidden dir sibling exposed', 'n/a');
+    writeProbe(join(hiddenDir, 'run.sh'), 'Hidden dir page', '/sibling.sh');
+    writeProbe(tempSibling, 'Temp sibling exposed', 'n/a');
+    writeProbe(tempScript, 'Temp page', `/${tempSibling.slice(tempSibling.lastIndexOf('/') + 1)}`);
+    const cases = [
+      { file: join(scratch, '.hidden.sh'), title: 'Hidden page' },
+      { file: join(hiddenDir, 'run.sh'), title: 'Hidden dir page' },
+      { file: tempScript, title: 'Temp page' },
+    ];
+    if (hasVarTmp) {
+      writeProbe(varTmpSibling, 'Var tmp sibling exposed', 'n/a');
+      writeProbe(varTmpScript, 'Var tmp page', `/${varTmpSibling.slice(varTmpSibling.lastIndexOf('/') + 1)}`);
+      cases.push({ file: varTmpScript, title: 'Var tmp page' });
+    }
+    await openPreview(page);
+    const address = panel(page).locator('.preview-path');
+    for (const item of cases) {
+      await address.fill(`cgi://${item.file}`);
+      await address.press('Enter');
+      const frame = panel(page).locator('.preview-frame').contentFrame();
+      await frame.getByRole('heading', { name: item.title }).waitFor();
+      await until(async () => /^\d+:/.test(await frame.locator('#probe').textContent().catch(() => '')));
+      assert.match(await frame.locator('#probe').textContent(), /^404:/, item.title);
+    }
+    assert.equal(errors.length, cases.length);
+    assert.ok(errors.every((message) => message.includes('404')));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(tempScript, { force: true });
+    rmSync(tempSibling, { force: true });
+    if (hasVarTmp) {
+      rmSync(varTmpScript, { force: true });
+      rmSync(varTmpSibling, { force: true });
+    }
+  }
+}));
+
+test('a command page externalizes cross-host and target GETs and rejects their POSTs', { timeout: 180000 }, () => withHome('wangcai-preview-cgi-external', lists, async ({ home, open }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  const other = join(scripts, 'other.sh');
+  writeFileSync(other, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Other %s</h1>' \"$QUERY_STRING\"",
+    '',
+  ].join('\n'));
+  chmodSync(other, 0o755);
+  const external = join(scripts, 'external.sh');
+  writeFileSync(external, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "cat <<'HTML'",
+    '<!doctype html><html><body>',
+    '<h1>External home</h1>',
+    '<a id="cross-link" href="http://example.com/docs?x=1#frag">Cross link</a>',
+    '<a id="same-target-link" href="/scripts/other.sh?from=blank" target="_blank">Blank link</a>',
+    '<a id="same-link" href="/scripts/other.sh?from=same">Same link</a>',
+    '<form method="get" action="http://example.com/search?ignored=1"><input name="q" value="hello world"><button id="cross-get">Cross GET</button></form>',
+    '<form id="cross-post-form" method="post" action="http://example.com/post" onsubmit="this.dataset.submitted=\'yes\'"><input name="q" value="secret"><button id="cross-post">Cross POST</button></form>',
+    '<form method="get" target="_blank" action="/scripts/other.sh"><input name="prefix" value="target/"><button id="target-get">Target GET</button></form>',
+    '<form id="target-post-form" method="post" target="_blank" action="/scripts/other.sh" onsubmit="this.dataset.submitted=\'yes\'"><input name="prefix" value="target/"><button id="target-post">Target POST</button></form>',
+    '</body></html>',
+    'HTML',
+    '',
+  ].join('\n'));
+  chmodSync(external, 0o755);
+  const { desktop, page } = await open();
+  await desktop.evaluate(({ shell }) => {
+    globalThis.__wangcaiOpened = [];
+    shell.openExternal = async (url) => { globalThis.__wangcaiOpened.push(url); };
+  });
+  const opened = () => desktop.evaluate(() => globalThis.__wangcaiOpened.slice());
+  const resetOpened = () => desktop.evaluate(() => { globalThis.__wangcaiOpened = []; });
+  await openPreview(page);
+  const address = panel(page).locator('.preview-path');
+  await address.fill('cgi://scripts/external.sh');
+  await address.press('Enter');
+  let frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'External home' }).waitFor();
+  const stay = async (label) => {
+    await page.waitForTimeout(150);
+    assert.equal(await address.inputValue(), 'cgi://scripts/external.sh', label);
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'External home' }).waitFor();
+  };
+  await resetOpened();
+  await frame.locator('#cross-link').click();
+  await until(async () => (await opened()).includes('http://example.com/docs?x=1#frag'));
+  await stay('cross-host link');
+  await resetOpened();
+  await frame.locator('#same-target-link').click();
+  await until(async () => (await opened()).length === 1);
+  assert.match((await opened())[0], /^http:\/\/[^/]+\.localhost:\d+\/scripts\/other\.sh\?from=blank$/);
+  await stay('target link');
+  await resetOpened();
+  await frame.locator('#cross-get').click();
+  await until(async () => (await opened()).length === 1);
+  assert.deepEqual(await opened(), ['http://example.com/search?q=hello+world']);
+  await stay('cross-host GET');
+  await resetOpened();
+  await frame.locator('#cross-post').click();
+  await until(async () => (await frame.locator('#cross-post-form').getAttribute('data-submitted').catch(() => '')) === 'yes');
+  await stay('cross-host POST');
+  assert.deepEqual(await opened(), []);
+  await resetOpened();
+  await frame.locator('#target-get').click();
+  await until(async () => (await opened()).length === 1);
+  assert.match((await opened())[0], /^http:\/\/[^/]+\.localhost:\d+\/scripts\/other\.sh\?prefix=target%2F$/);
+  await stay('target GET');
+  await resetOpened();
+  await frame.locator('#target-post').click();
+  await until(async () => (await frame.locator('#target-post-form').getAttribute('data-submitted').catch(() => '')) === 'yes');
+  await stay('target POST');
+  assert.deepEqual(await opened(), []);
+  await resetOpened();
+  await frame.locator('#same-link').click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other from=same' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?from=same');
+  assert.deepEqual(await opened(), []);
+}));
+
+test('an HTML preview opens its external links and respects page click handlers', { timeout: 180000 }, () => withHome('wangcai-preview-html-links', lists, async ({ home, open }) => {
+  const html = join(home, 'links.html');
+  writeFileSync(html, [
+    '<!doctype html><script>window.addEventListener("click", function (event) { if (event.target && event.target.id === "early-stop") event.stopImmediatePropagation(); }, true);</script><html><body>',
+    '<h1>HTML links</h1>',
+    '<a id="external" href="https://example.com/page?x=1">External</a>',
+    '<a id="cancel" href="https://example.com/cancel" onclick="return false">Cancel</a>',
+    '<a id="relative" href="other.html">Relative</a>',
+    '<a id="late-cancel" href="https://example.com/late">Late cancel</a>',
+    '<a id="late-stop" href="https://example.com/stop">Late stop</a>',
+    '<a id="capture-stop" href="https://example.com/capture">Capture stop</a>',
+    '<a id="early-stop" href="https://example.com/early">Early stop</a>',
+    '<p id="mark">no</p>',
+    '<script>',
+    'window.addEventListener("click", function (event) {',
+    '  if (event.target && event.target.id === "capture-stop") event.stopPropagation();',
+    '}, true);',
+    'window.addEventListener("click", function (event) {',
+    '  if (event.target && event.target.id === "late-cancel") { event.preventDefault(); document.getElementById("mark").textContent = "yes"; }',
+    '  if (event.target && event.target.id === "late-stop") event.stopPropagation();',
+    '});',
+    '</script>',
+    '</body></html>',
+  ].join('\n'));
+  const { desktop, page } = await open();
+  await desktop.evaluate(({ shell }) => {
+    globalThis.__wangcaiOpened = [];
+    shell.openExternal = async (url) => { globalThis.__wangcaiOpened.push(url); };
+  });
+  const opened = () => desktop.evaluate(() => globalThis.__wangcaiOpened.slice());
+  await openPreview(page);
+  await send(page, { type: 'file', machine, path: html });
+  let frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'HTML links' }).waitFor();
+  const stay = async () => {
+    await page.waitForTimeout(150);
+    assert.equal(await panel(page).locator('.preview-path').inputValue(), html);
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'HTML links' }).waitFor();
+  };
+  await frame.locator('#external').click();
+  await until(async () => (await opened()).includes('https://example.com/page?x=1'));
+  await stay();
+  await frame.locator('#cancel').click();
+  await stay();
+  await frame.locator('#relative').click();
+  await stay();
+  assert.deepEqual(await opened(), ['https://example.com/page?x=1']);
+  await frame.locator('#late-cancel').click();
+  await until(async () => (await frame.locator('#mark').textContent().catch(() => '')) === 'yes');
+  await stay();
+  assert.deepEqual(await opened(), ['https://example.com/page?x=1']);
+  await frame.locator('#late-stop').click();
+  await until(async () => (await opened()).includes('https://example.com/stop'));
+  await stay();
+  await frame.locator('#capture-stop').click();
+  await until(async () => (await opened()).includes('https://example.com/capture'));
+  await stay();
+  await frame.locator('#early-stop').click();
+  await until(async () => (await opened()).includes('https://example.com/early'));
+  await stay();
+  assert.deepEqual(await opened(), [
+    'https://example.com/page?x=1', 'https://example.com/stop', 'https://example.com/capture', 'https://example.com/early',
+  ]);
+}));
+
+test('a command page lets its own handlers cancel links and forms', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-cancel', lists, async ({ home, page, errors }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  const other = join(scripts, 'other.sh');
+  writeFileSync(other, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Other %s</h1>' \"$QUERY_STRING\"",
+    '',
+  ].join('\n'));
+  chmodSync(other, 0o755);
+  const post = join(scripts, 'cancelpost.sh');
+  writeFileSync(post, [
+    '#!/bin/sh',
+    'body=$(cat)',
+    'mode=${QUERY_STRING#mode=}',
+    'count=0; if [ -f "$PWD/cancelpost-$mode.count" ]; then count=$(cat "$PWD/cancelpost-$mode.count"); fi; count=$((count + 1)); printf "%s" "$count" > "$PWD/cancelpost-$mode.count"',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Cancel POST %s</h1><p id=\"count\">%s</p><pre id=\"body\">%s</pre>' \"$REQUEST_METHOD\" \"$count\" \"$body\"",
+    '',
+  ].join('\n'));
+  chmodSync(post, 0o755);
+  const cancel = join(scripts, 'cancel.sh');
+  writeFileSync(cancel, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "cat <<'HTML'",
+    '<!doctype html><html><body>',
+    '<h1>Cancel home</h1>',
+    '<a id="normal-link" href="/scripts/other.sh?from=normal">Normal link</a>',
+    '<a id="inline-link" href="/scripts/other.sh?from=inline" onclick="return false">Inline link</a>',
+    '<a id="page-link" href="/scripts/other.sh?from=page">Page link</a>',
+    '<a id="capture-stop-link" href="/scripts/other.sh?from=capture-stop">Capture stop link</a>',
+    '<a id="capture-immediate-link" href="/scripts/other.sh?from=capture-immediate">Capture immediate link</a>',
+    '<a id="bubble-stop-link" href="/scripts/other.sh?from=bubble-stop">Bubble stop link</a>',
+    '<a id="bubble-cancel-link" href="/scripts/other.sh?from=bubble-cancel">Bubble cancel link</a>',
+    '<form id="inline-form" method="post" action="/scripts/cancelpost.sh?mode=inline" onsubmit="this.dataset.canceled=\'yes\'; return false"><input name="field" value="v"><button type="submit">Inline Form</button></form>',
+    '<form id="value-form" method="post" action="/scripts/cancelpost.sh?mode=value" onsubmit="this.dataset.canceled=\'yes\'; event.returnValue=false"><input name="field" value="v"><button type="submit">Value Form</button></form>',
+    '<form id="window-form" method="post" action="/scripts/cancelpost.sh?mode=window"><input name="field" value="v"><button type="submit">Window Form</button></form>',
+    '<form id="immediate-cancel" method="post" action="/scripts/cancelpost.sh?mode=immediate-cancel" onsubmit="this.dataset.canceled=\'yes\'; event.stopImmediatePropagation(); event.preventDefault()"><input name="field" value="v"><button type="submit">Immediate Cancel</button></form>',
+    '<form id="immediate-false" method="post" action="/scripts/cancelpost.sh?mode=immediate-false" onsubmit="this.dataset.canceled=\'yes\'; event.stopImmediatePropagation(); return false"><input name="field" value="v"><button type="submit">Immediate False</button></form>',
+    '<form id="stop-form" method="post" action="/scripts/cancelpost.sh?mode=stop"><input name="field" value="stopped"><button type="submit">Stop Form</button></form>',
+    '<form id="cancelbubble-form" method="post" action="/scripts/cancelpost.sh?mode=cancelbubble" onsubmit="event.cancelBubble=true"><input name="field" value="bubbled"><button type="submit">CancelBubble Form</button></form>',
+    '<form id="stop-bubble-form" method="post" action="/scripts/cancelpost.sh?mode=stop-bubble"><input name="field" value="stop-bubbled"><button type="submit">Stop Bubble Form</button></form>',
+    '<form id="cancelbubble-bubble-form" method="post" action="/scripts/cancelpost.sh?mode=cancelbubble-bubble"><input name="field" value="cancelbubble-bubbled"><button type="submit">CancelBubble Bubble Form</button></form>',
+    '<form id="cross-post" method="post" action="http://other.example/post" onsubmit="this.dataset.submitted=\'yes\'"><input name="field" value="v"><button type="submit">Cross POST</button></form>',
+    '<form id="target-post" method="post" target="_blank" action="/scripts/other.sh" onsubmit="this.dataset.submitted=\'yes\'"><input name="field" value="v"><button type="submit">Target POST</button></form>',
+    '<form id="invalid-method" method="post" action="/scripts/other.sh"><input name="prefix" value="invalid-method/"><button type="submit" formmethod="put">Invalid Method</button></form>',
+    '<dialog id="dlg"><form id="dialog-form" method="dialog"><button>Close Dialog</button></form></dialog>',
+    '<button type="button" id="open-dialog" onclick="document.getElementById(\'dlg\').showModal()">Open Dialog</button>',
+    '<p id="click-mark">no</p>',
+    '<script>',
+    'window.addEventListener("click", function (event) {',
+    '  if (event.target && event.target.id === "capture-stop-link") event.stopPropagation();',
+    '  if (event.target && event.target.id === "capture-immediate-link") event.stopImmediatePropagation();',
+    '}, true);',
+    'window.addEventListener("click", function (event) {',
+    '  if (event.target && event.target.id === "page-link") { event.preventDefault(); document.getElementById("click-mark").textContent = "yes"; }',
+    '  if (event.target && event.target.id === "bubble-stop-link") event.stopPropagation();',
+    '  if (event.target && event.target.id === "bubble-cancel-link") event.cancelBubble = true;',
+    '});',
+    'window.addEventListener("submit", function (event) {',
+    '  if (event.target && event.target.id === "window-form") { event.preventDefault(); event.target.dataset.canceled = "yes"; }',
+    '  if (event.target && event.target.id === "stop-bubble-form") event.stopPropagation();',
+    '  if (event.target && event.target.id === "cancelbubble-bubble-form") event.cancelBubble = true;',
+    '}, false);',
+    'window.addEventListener("submit", function (event) {',
+    '  if (event.target && event.target.id === "stop-form") event.stopPropagation();',
+    '}, true);',
+    '</script>',
+    '</body></html>',
+    'HTML',
+    '',
+  ].join('\n'));
+  chmodSync(cancel, 0o755);
+  await openPreview(page);
+  const address = panel(page).locator('.preview-path');
+  const openCancel = async () => {
+    await address.fill('cgi://scripts/cancel.sh');
+    await address.press('Enter');
+    const frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Cancel home' }).waitFor();
+    return frame;
+  };
+  let frame = await openCancel();
+  const stayCancel = async (label) => {
+    await page.waitForTimeout(150);
+    assert.equal(await address.inputValue(), 'cgi://scripts/cancel.sh', label);
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Cancel home' }).waitFor();
+  };
+  await frame.locator('#inline-link').click();
+  await stayCancel('inline link return false');
+  await frame.locator('#page-link').click();
+  await until(async () => (await frame.locator('#click-mark').textContent().catch(() => '')) === 'yes');
+  await stayCancel('window click listener preventDefault');
+  await frame.locator('#normal-link').click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other from=normal' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?from=normal');
+  for (const [selector, query] of [
+    ['#capture-stop-link', 'capture-stop'],
+    ['#capture-immediate-link', 'capture-immediate'],
+    ['#bubble-stop-link', 'bubble-stop'],
+    ['#bubble-cancel-link', 'bubble-cancel'],
+  ]) {
+    frame = await openCancel();
+    await frame.locator(selector).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: `Other from=${query}` }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://scripts/other.sh?from=${query}`);
+  }
+  frame = await openCancel();
+  for (const [selector, label] of [
+    ['#inline-form', 'inline submit return false'],
+    ['#value-form', 'submit returnValue false'],
+    ['#window-form', 'window submit listener preventDefault'],
+    ['#immediate-cancel', 'stopImmediatePropagation then preventDefault'],
+    ['#immediate-false', 'stopImmediatePropagation then return false'],
+  ]) {
+    await frame.locator(`${selector} button`).click();
+    await until(async () => (await frame.locator(selector).getAttribute('data-canceled').catch(() => '')) === 'yes');
+    await stayCancel(label);
+  }
+  for (const selector of ['#cross-post', '#target-post']) {
+    await frame.locator(`${selector} button`).click();
+    await until(async () => (await frame.locator(selector).getAttribute('data-submitted').catch(() => '')) === 'yes');
+    await stayCancel(`${selector} rejected POST`);
+  }
+  await frame.locator('#invalid-method button').click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Other prefix=invalid-method%2F' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/other.sh?prefix=invalid-method%2F');
+  frame = await openCancel();
+  await frame.locator('#stop-form button').click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Cancel POST POST' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/cancelpost.sh?mode=stop');
+  assert.match(await frame.locator('#body').innerText(), /field=stopped/);
+  frame = await openCancel();
+  await frame.locator('#cancelbubble-form button').click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Cancel POST POST' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/cancelpost.sh?mode=cancelbubble');
+  assert.equal(await frame.locator('#count').innerText(), '1');
+  assert.match(await frame.locator('#body').innerText(), /field=bubbled/);
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    const count = await current.locator('#count').textContent().catch(() => '');
+    const body = await current.locator('#body').textContent().catch(() => '');
+    const heading = await current.getByRole('heading', { name: 'Cancel POST POST' }).isVisible().catch(() => false);
+    return count === '2' && /field=bubbled/.test(body ?? '') && heading;
+  });
+  for (const [selector, mode, field] of [
+    ['#stop-bubble-form', 'stop-bubble', 'stop-bubbled'],
+    ['#cancelbubble-bubble-form', 'cancelbubble-bubble', 'cancelbubble-bubbled'],
+  ]) {
+    frame = await openCancel();
+    await frame.locator(`${selector} button`).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Cancel POST POST' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://scripts/cancelpost.sh?mode=${mode}`);
+    assert.match(await frame.locator('#body').innerText(), new RegExp(`field=${field}`));
+  }
+  frame = await openCancel();
+  await frame.locator('#open-dialog').click();
+  await until(async () => await frame.locator('#dlg').evaluate((element) => element.open));
+  await frame.getByRole('button', { name: 'Close Dialog' }).click();
+  await until(async () => !(await frame.locator('#dlg').evaluate((element) => element.open).catch(() => true)));
+  await stayCancel('dialog method form');
+  assert.deepEqual(errors, []);
+}));
+
+test('a CGI app fetches data, posts forms and uses workspace root paths through the gateway', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-app', lists, async ({ home, page, errors }) => {
+  const tools = join(home, 'tools');
+  const assets = join(home, 'assets');
+  mkdirSync(tools);
+  mkdirSync(assets);
+  writeFileSync(join(assets, 'pic.png'), png);
+  const data = join(tools, 'data.sh');
+  writeFileSync(data, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/tools/data.count" ]; then count=$(cat "$PWD/tools/data.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/tools/data.count"',
+    "printf 'Content-Type: application/json; charset=utf-8\\n\\n'",
+    'printf \'{"count":%s}\' "$count"',
+    '',
+  ].join('\n'));
+  chmodSync(data, 0o755);
+  const echo = join(tools, 'echo.sh');
+  writeFileSync(echo, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/tools/echo.count" ]; then count=$(cat "$PWD/tools/echo.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/tools/echo.count"',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    'printf \'<h1>Echo %s</h1><p id="method">%s</p><pre id="body">%s</pre><span id="count">%s</span>\' "$QUERY_STRING" "$REQUEST_METHOD" "$(cat)" "$count"',
+    '',
+  ].join('\n'));
+  chmodSync(echo, 0o755);
+  const next = join(tools, 'next.sh');
+  writeFileSync(next, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Next %s</h1>' \"$QUERY_STRING\"",
+    '',
+  ].join('\n'));
+  chmodSync(next, 0o755);
+  const failing = join(tools, 'fail.sh');
+  writeFileSync(failing, '#!/bin/sh\necho post-failed >&2\nexit 2\n');
+  chmodSync(failing, 0o755);
+  const app = join(tools, 'app.sh');
+  writeFileSync(app, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "cat <<'HTML'",
+    '<!doctype html><html><body data-marker="marker"><h1>Gateway App</h1>',
+    '<img id="asset" src="/assets/pic.png"><div id="rows">initial</div>',
+    '<button id="load" type="button" onclick="loadRows()">再次读取</button>',
+    '<a id="root-link" href="/tools/next.sh?from=link">next</a>',
+    '<form method="post" action="/tools/echo.sh?from=form"><input name="name" value="post-value"><button type="submit">提交</button></form>',
+    '<form method="post" action="/tools/fail.sh"><button type="submit">失败提交</button></form>',
+    '<script>',
+    'document.body.dataset.marker = String(Math.random());',
+    'function loadRows() { return fetch("/tools/data.sh").then((r) => r.json()).then((data) => { document.getElementById("rows").textContent = "rows " + data.count; }); }',
+    'loadRows();',
+    '</script></body></html>',
+    'HTML',
+    '',
+  ].join('\n'));
+  chmodSync(app, 0o755);
+  await openPreview(page);
+  const address = panel(page).locator('.preview-path');
+  await address.fill('cgi://tools/app.sh');
+  await address.press('Enter');
+  let frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Gateway App' }).waitFor();
+  await until(async () => (await frame.locator('#rows').innerText()) === 'rows 1');
+  const marker = await frame.locator('body').getAttribute('data-marker');
+  assert.ok(marker && marker !== 'marker');
+  await frame.getByRole('button', { name: '再次读取' }).click();
+  await until(async () => (await frame.locator('#rows').innerText()) === 'rows 2');
+  assert.equal(await frame.locator('body').getAttribute('data-marker'), marker, 'fetch updates the same document');
+  await until(async () => (await frame.locator('#asset').evaluate((image) => image.naturalWidth)) === 1);
+  await frame.getByRole('button', { name: '提交', exact: true }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Echo from=form' }).waitFor();
+  assert.equal(await frame.locator('#method').innerText(), 'POST');
+  assert.equal(await frame.locator('#body').innerText(), 'name=post-value');
+  await until(async () => (await address.inputValue()) === 'cgi://tools/echo.sh?from=form');
+  assert.equal(await frame.locator('#count').innerText(), '1');
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return await current.locator('#count').textContent().catch(() => null) === '2';
+  });
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  assert.equal(await frame.locator('#method').innerText(), 'POST');
+  assert.equal(await frame.locator('#body').innerText(), 'name=post-value');
+  await panel(page).getByRole('button', { name: '后退' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Gateway App' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://tools/app.sh');
+  await panel(page).getByRole('button', { name: '前进' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return await current.locator('#count').textContent().catch(() => null) === '3';
+  });
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  assert.equal(await frame.locator('#method').innerText(), 'POST');
+  assert.equal(await frame.locator('#body').innerText(), 'name=post-value');
+  await panel(page).getByRole('button', { name: '后退' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Gateway App' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://tools/app.sh');
+  const retainedMarker = await frame.locator('body').getAttribute('data-marker');
+  await frame.getByRole('button', { name: '失败提交' }).click();
+  await page.locator('.notification.error').filter({ hasText: 'post-failed' }).waitFor();
+  await panel(page).locator('.preview-progress').waitFor({ state: 'hidden' });
+  assert.equal(await frame.locator('body').getAttribute('data-marker'), retainedMarker, 'a failed POST keeps the previous page');
+  await frame.getByRole('link', { name: 'next' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Next from=link' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://tools/next.sh?from=link');
+  assert.deepEqual(errors, []);
+}));
+
+test('two workspaces share the same gateway server with their own session origins', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-workspaces', lists, async ({ home, page, errors }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  for (const name of ['one', 'two']) {
+    const file = join(scripts, `${name}.sh`);
+    writeFileSync(file, `#!/bin/sh\nprintf 'Content-Type: text/html; charset=utf-8\\n\\n'\nprintf '<h1>${name}</h1>'\n`);
+    chmodSync(file, 0o755);
+  }
+  const openWith = async (name) => {
+    await createWorkspace(page);
+    await showView(page);
+    const workspaceId = await page.evaluate(async () => (await window.wangcai.call('request', 'terminal-agent', 'config')).active);
+    const click = { type: 'cgi', uri: `cgi://scripts/${name}.sh`, machine, workspaceId, cwd: home };
+    await page.evaluate((payload) => window.wangcai.call('publish', 'onclick', payload, 'window'), click);
+    const uri = `cgi://scripts/${name}.sh`;
+    await until(async () => (await panel(page).locator('.preview-path').evaluateAll((items, expected) => items.some((item) => item.value === expected), uri)));
+  };
+  await openWith('one');
+  await openWith('two');
+  await until(async () => (await panel(page).locator('.preview-frame').count()) === 2);
+  const origins = await panel(page).locator('.preview-frame').evaluateAll((frames) => frames.map((frame) => new URL(frame.src).origin));
+  assert.equal(origins.length, 2);
+  const parsed = origins.map((origin) => new URL(origin));
+  assert.equal(new Set(parsed.map((url) => url.port)).size, 1, 'one gateway port serves both workspaces');
+  assert.equal(new Set(origins).size, 2, 'each workspace has its own session origin');
+  assert.deepEqual(errors, []);
+}));
+
 test('a cgi onclick from another plugin opens its page here, and other content clicks are ignored', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-click', lists, async ({ home, page, errors }) => {
   const scripts = join(home, 'scripts');
   mkdirSync(scripts);
+  mkdirSync(join(scripts, 'static.sh'));
+  writeFileSync(join(scripts, 'static.sh', 'asset.txt'), 'static-first');
   const gen = join(scripts, 'gen.sh');
   writeFileSync(gen, '#!/bin/sh\nprintf \'<h1>Linked %s</h1>\' "$QUERY_STRING"\n');
   chmodSync(gen, 0o755);
@@ -436,7 +1017,7 @@ test('a cgi onclick from another plugin opens its page here, and other content c
   const workspaceId = await page.evaluate(async () => (await window.wangcai.call('request', 'terminal-agent', 'config')).active);
   const click = { type: 'cgi', uri: 'cgi://scripts/gen.sh?from=click', machine, workspaceId, cwd: home };
   await page.evaluate((payload) => window.wangcai.call('publish', 'onclick', payload, 'window'), click);
-  const frame = panel(page).locator('.preview-frame').contentFrame();
+  let frame = panel(page).locator('.preview-frame').contentFrame();
   await frame.getByRole('heading', { name: 'Linked from=click' }).waitFor();
   await until(async () => (await panel(page).locator('.preview-path').inputValue()) === 'cgi://scripts/gen.sh?from=click');
   // A content this view does not draw does not replace the page.
@@ -445,6 +1026,460 @@ test('a cgi onclick from another plugin opens its page here, and other content c
   });
   await page.waitForTimeout(200);
   assert.equal(await panel(page).locator('.preview-path').inputValue(), 'cgi://scripts/gen.sh?from=click');
+  // A command launched from a subdirectory still maps root paths and file URLs to the workspace root.
+  mkdirSync(join(scripts, 'deep'));
+  writeFileSync(join(home, 'pic.png'), png);
+  writeFileSync(join(home, 'notes.md'), '# Root notes\n');
+  const deep = join(scripts, 'deep', 'root.sh');
+  writeFileSync(deep, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Root from=sub</h1><img id=\"root-image\" src=\"/pic.png\"><a id=\"root-file\" href=\"file://notes.md\">root notes</a>'",
+    '',
+  ].join('\n'));
+  chmodSync(deep, 0o755);
+  const subClick = { type: 'cgi', uri: 'cgi://deep/root.sh?from=sub', machine, workspaceId, cwd: scripts };
+  await page.evaluate((payload) => window.wangcai.call('publish', 'onclick', payload, 'window'), subClick);
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Root from=sub' }).waitFor();
+  await until(async () => (await frame.locator('#root-image').evaluate((image) => image.naturalWidth)) === 1);
+  await until(async () => (await panel(page).locator('.preview-path').inputValue()) === 'cgi://deep/root.sh?from=sub');
+  await frame.getByRole('link', { name: 'root notes' }).click();
+  await panel(page).getByRole('heading', { name: 'Root notes' }).waitFor();
+  await until(async () => (await panel(page).locator('.preview-path').inputValue()) === join(home, 'notes.md'));
+  assert.deepEqual(errors, []);
+}));
+
+test('a command page follows redirects, script navigations and POST failures', { timeout: 180000 }, () => withWindow('wangcai-preview-cgi-redirect', lists, async ({ home, page, errors }) => {
+  const scripts = join(home, 'scripts');
+  mkdirSync(scripts);
+  writeFileSync(join(home, 'notes.txt'), 'Redirected notes');
+  const redirect = join(scripts, 'redirect.sh');
+  writeFileSync(redirect, '#!/bin/sh\nprintf \'Status: 302 Found\\nLocation: /notes.txt\\n\\n\'\n');
+  chmodSync(redirect, 0o755);
+  const failing = join(scripts, 'fail.sh');
+  writeFileSync(failing, '#!/bin/sh\necho "nav-failed$QUERY_STRING" >&2\nexit 2\n');
+  chmodSync(failing, 0o755);
+  const next = join(scripts, 'next.sh');
+  writeFileSync(next, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/next.count" ]; then count=$(cat "$PWD/next.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/next.count"',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Next page</h1><p id=\"next-method\">%s</p><span id=\"next-count\">%s</span><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?next=1&#39;\">Next Fail</button>' \"$REQUEST_METHOD\" \"$count\"",
+    '',
+  ].join('\n'));
+  chmodSync(next, 0o755);
+  const navfail = join(scripts, 'navfail.sh');
+  writeFileSync(navfail, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Nav page</h1><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?a=1&#39;\">Navigate A</button><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?b=2&#39;\">Navigate B</button><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?c=3&#39;\">Navigate C</button><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?d=4&#39;\">Navigate D</button><button type=\"button\" onclick=\"location.href=&#39;/scripts/next.sh?from=script&#39;\">Go Next</button>'",
+    '',
+  ].join('\n'));
+  chmodSync(navfail, 0o755);
+  const flaky = join(scripts, 'flaky.sh');
+  writeFileSync(flaky, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/flaky.count" ]; then count=$(cat "$PWD/flaky.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/flaky.count"',
+    'if [ "$count" != "1" ]; then echo restore-failed >&2; exit 2; fi',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Flaky restore</h1><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?flaky=1&#39;\">Flaky Fail</button>'",
+    '',
+  ].join('\n'));
+  chmodSync(flaky, 0o755);
+  const form = join(scripts, 'form.sh');
+  writeFileSync(form, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Form page</h1><form method=\"post\" action=\"/scripts/postpage.sh\"><input name=\"field\" value=\"posted\"><button type=\"submit\">Send Post</button></form>'",
+    '',
+  ].join('\n'));
+  chmodSync(form, 0o755);
+  const redirform = join(scripts, 'redirform.sh');
+  writeFileSync(redirform, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Redirect form</h1><form method=\"post\" action=\"/scripts/postredir.sh\"><input name=\"redir\" value=\"yes\"><button type=\"submit\">Redir Post</button></form>'",
+    '',
+  ].join('\n'));
+  chmodSync(redirform, 0o755);
+  const redirectMethods = join(scripts, 'redirectmethods.sh');
+  writeFileSync(redirectMethods, [
+    '#!/bin/sh',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Redirect methods</h1><form method=\"post\" action=\"/scripts/redir307.sh\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send 307</button></form><form method=\"post\" action=\"/scripts/redir308.sh\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send 308</button></form><form method=\"post\" action=\"/scripts/self307.sh\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send Self 307</button></form><form method=\"post\" action=\"/scripts/self308.sh\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send Self 308</button></form><form method=\"post\" action=\"/scripts/target.sh?mode=hash#form-frag\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send Hash</button></form><form method=\"post\" action=\"/scripts/target.sh?mode=early\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send Early Hash</button></form><form id=\"programmatic\" method=\"post\" action=\"/scripts/target.sh?mode=programmatic\"><input name=\"field\" value=\"preserved\"><input name=\"submit\" value=\"shadow\"></form><button type=\"button\" onclick=\"HTMLFormElement.prototype.submit.call(document.getElementById(&#39;programmatic&#39;))\">Send Programmatic</button><form id=\"requestprogrammatic\" method=\"post\" action=\"/scripts/target.sh?mode=request\"><input name=\"field\" value=\"preserved\"></form><button type=\"button\" onclick=\"document.getElementById(&#39;requestprogrammatic&#39;).requestSubmit()\">Send RequestSubmit</button><form method=\"post\" action=\"/scripts/enctype.sh\"><input name=\"field\" value=\"preserved\"><button type=\"submit\" formenctype=\"multipart/form-data\">Send Enctype</button></form><form method=\"post\" action=\"/scripts/enctype.sh\" enctype=\"multipart/form-data\"><input name=\"field\" value=\"preserved\"><button type=\"submit\" formenctype=\"\">Send Empty Enctype</button></form><form method=\"post\" action=\"/scripts/fileecho.sh\" enctype=\"multipart/form-data\"><input type=\"file\" name=\"upload\"><button type=\"submit\">Send File</button></form><form method=\"post\" action=\"/scripts/target.sh?mode=canceled\" onsubmit=\"event.preventDefault(); this.dataset.canceled=&#39;yes&#39;\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send Canceled</button></form><form method=\"post\" action=\"/scripts/target.sh?mode=stopped\" onsubmit=\"event.stopPropagation()\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send Stopped</button></form><form id=\"synthetic\" method=\"post\" action=\"/scripts/target.sh?mode=synthetic\"><input name=\"field\" value=\"preserved\"></form><button type=\"button\" onclick=\"document.getElementById(&#39;synthetic&#39;).dispatchEvent(new Event(&#39;submit&#39;,{bubbles:true,cancelable:true}))\">Send Synthetic</button><form method=\"post\" action=\"/scripts/redir-missing.sh\"><input name=\"field\" value=\"preserved\"><button type=\"submit\">Send Missing</button></form>'",
+    '',
+  ].join('\n'));
+  chmodSync(redirectMethods, 0o755);
+  const redirMissing = join(scripts, 'redir-missing.sh');
+  writeFileSync(redirMissing, [
+    '#!/bin/sh',
+    "printf 'Status: 302 Found\\nLocation: /missing-file.txt\\n\\n'",
+    '',
+  ].join('\n'));
+  chmodSync(redirMissing, 0o755);
+  const enctype = join(scripts, 'enctype.sh');
+  writeFileSync(enctype, [
+    '#!/bin/sh',
+    'body=$(cat)',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Enctype result</h1><p id=\"enctype-method\">%s</p><p id=\"enctype-type\">%s</p><pre id=\"enctype-body\">%s</pre>' \"$REQUEST_METHOD\" \"$CONTENT_TYPE\" \"$body\"",
+    '',
+  ].join('\n'));
+  chmodSync(enctype, 0o755);
+  const fileecho = join(scripts, 'fileecho.sh');
+  writeFileSync(fileecho, [
+    '#!/bin/sh',
+    'body=$(cat)',
+    'count=0; if [ -f "$PWD/fileecho.count" ]; then count=$(cat "$PWD/fileecho.count"); fi; count=$((count + 1)); printf "%s" "$count" > "$PWD/fileecho.count"',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Upload result</h1><p id=\"upload-method\">%s</p><p id=\"upload-count\">%s</p><pre id=\"upload-body\">%s</pre>' \"$REQUEST_METHOD\" \"$count\" \"$body\"",
+    '',
+  ].join('\n'));
+  chmodSync(fileecho, 0o755);
+  for (const status of [307, 308]) {
+    const redir = join(scripts, `redir${status}.sh`);
+    writeFileSync(redir, [
+      '#!/bin/sh',
+      `count=0; if [ -f "$PWD/redir${status}.count" ]; then count=$(cat "$PWD/redir${status}.count"); fi; count=$((count + 1)); printf "%s" "$count" > "$PWD/redir${status}.count"`,
+      `printf 'Status: ${status} Temporary Redirect\\nLocation: /scripts/target.sh?mode=${status}\\n\\n'`,
+      '',
+    ].join('\n'));
+    chmodSync(redir, 0o755);
+    const selfRedir = join(scripts, `self${status}.sh`);
+    writeFileSync(selfRedir, [
+      '#!/bin/sh',
+      `count=0; if [ -f "$PWD/self${status}.count" ]; then count=$(cat "$PWD/self${status}.count"); fi; count=$((count + 1)); printf "%s" "$count" > "$PWD/self${status}.count"`,
+      `if [ "$count" = "1" ]; then printf 'Status: ${status} Temporary Redirect\\nLocation: /scripts/self${status}.sh#same-${status}\\n\\n'; exit 0; fi`,
+      "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+      `printf '<h1>Self ${status}</h1><p id="self-method">%s</p><p id="self-count">%s</p>' "$REQUEST_METHOD" "$count"`,
+      '',
+    ].join('\n'));
+    chmodSync(selfRedir, 0o755);
+  }
+  const target = join(scripts, 'target.sh');
+  writeFileSync(target, [
+    '#!/bin/sh',
+    'body=$(cat)',
+    'mode=${QUERY_STRING#mode=}',
+    'count=0; if [ -f "$PWD/target-$mode.count" ]; then count=$(cat "$PWD/target-$mode.count"); fi; count=$((count + 1)); printf "%s" "$count" > "$PWD/target-$mode.count"',
+    'prefix=""',
+    'if [ "$mode" = "early" ]; then prefix="<script>location.hash=\'early\'</script>"; fi',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Method target</h1><p id=\"target-method\">%s</p><p id=\"target-body\">%s</p><p id=\"target-count\">%s</p>%s<button id=\"set-hash\" type=\"button\" onclick=\"location.hash=&#39;later&#39;\">Set Hash</button>' \"$REQUEST_METHOD\" \"$body\" \"$count\" \"$prefix\"",
+    '',
+  ].join('\n'));
+  chmodSync(target, 0o755);
+  const postredir = join(scripts, 'postredir.sh');
+  writeFileSync(postredir, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/postredir.count" ]; then count=$(cat "$PWD/postredir.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/postredir.count"',
+    "printf 'Status: 302 Found\\nLocation: /scripts/next.sh?from=post-redirect\\n\\n'",
+    '',
+  ].join('\n'));
+  chmodSync(postredir, 0o755);
+  const restr = join(scripts, 'restr.sh');
+  writeFileSync(restr, [
+    '#!/bin/sh',
+    'count=0',
+    'if [ -f "$PWD/restr.count" ]; then count=$(cat "$PWD/restr.count"); fi',
+    'count=$((count + 1))',
+    'printf "%s" "$count" > "$PWD/restr.count"',
+    'if [ "$count" = "1" ]; then',
+    "  printf 'Content-Type: text/html; charset=utf-8\\n\\n<h1>Restore redirect</h1><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?rr=1&#39;\">Restore Redirect Fail</button>'",
+    'else',
+    "  printf 'Status: 302 Found\\nLocation: /scripts/next.sh?from=restored\\n\\n'",
+    'fi',
+    '',
+  ].join('\n'));
+  chmodSync(restr, 0o755);
+  const postpage = join(scripts, 'postpage.sh');
+  writeFileSync(postpage, [
+    '#!/bin/sh',
+    'body=$(cat)',
+    "printf 'Content-Type: text/html; charset=utf-8\\n\\n'",
+    "printf '<h1>Post result %s</h1><p id=\"post-body\">%s</p><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?post=1&#39;\">Post Fail A</button><button type=\"button\" onclick=\"location.href=&#39;/scripts/fail.sh?post=2&#39;\">Post Fail B</button><button type=\"button\" onclick=\"location.href=&#39;/scripts/next.sh?from=post&#39;\">Post Go Next</button>' \"$REQUEST_METHOD\" \"$body\"",
+    '',
+  ].join('\n'));
+  chmodSync(postpage, 0o755);
+  await openPreview(page);
+  const address = panel(page).locator('.preview-path');
+  await address.fill('cgi://scripts/redirect.sh');
+  await address.press('Enter');
+  let frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.locator('.preview-text').filter({ hasText: 'Redirected notes' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://notes.txt');
+  await address.fill('cgi://scripts/navfail.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Nav page' }).waitFor();
+  for (const [label, error] of [
+    ['Navigate A', 'nav-faileda=1'], ['Navigate B', 'nav-failedb=2'],
+    ['Navigate C', 'nav-failedc=3'], ['Navigate D', 'nav-failedd=4'],
+  ]) {
+    await frame.getByRole('button', { name: label }).click();
+    await page.locator('.notification.error').filter({ hasText: error }).waitFor();
+    await until(async () => {
+      const current = panel(page).locator('.preview-frame').contentFrame();
+      return await current.getByRole('heading', { name: 'Nav page' }).isVisible().catch(() => false);
+    });
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    assert.equal(await address.inputValue(), 'cgi://scripts/navfail.sh');
+    await page.waitForTimeout(150);
+  }
+  await frame.getByRole('button', { name: 'Go Next' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Next page' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/next.sh?from=script');
+  await frame.getByRole('button', { name: 'Next Fail' }).click();
+  await page.locator('.notification.error').filter({ hasText: 'nav-failednext=1' }).waitFor();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return await current.getByRole('heading', { name: 'Next page' }).isVisible().catch(() => false);
+  });
+  assert.equal(await address.inputValue(), 'cgi://scripts/next.sh?from=script');
+  await address.fill('cgi://scripts/flaky.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Flaky restore' }).waitFor();
+  await frame.getByRole('button', { name: 'Flaky Fail' }).click();
+  await page.locator('.notification.error').filter({ hasText: 'nav-failedflaky=1' }).waitFor();
+  await until(async () => readFileSync(join(home, 'flaky.count'), 'utf8') === '4');
+  await page.waitForTimeout(300);
+  assert.equal(readFileSync(join(home, 'flaky.count'), 'utf8'), '4', 'restoration stops after three failed attempts');
+  await panel(page).locator('.preview-message').filter({ hasText: '读取失败' }).waitFor();
+  await address.fill('cgi://scripts/form.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Form page' }).waitFor();
+  await frame.getByRole('button', { name: 'Send Post' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Post result POST' }).waitFor();
+  assert.match(await frame.locator('#post-body').innerText(), /field=posted/);
+  for (const [label, error] of [['Post Fail A', 'nav-failedpost=1'], ['Post Fail B', 'nav-failedpost=2']]) {
+    await frame.getByRole('button', { name: label }).click();
+    await page.locator('.notification.error').filter({ hasText: error }).waitFor();
+    await until(async () => {
+      const current = panel(page).locator('.preview-frame').contentFrame();
+      const heading = await current.getByRole('heading', { name: 'Post result POST' }).isVisible().catch(() => false);
+      const body = await current.locator('#post-body').textContent().catch(() => '');
+      return heading && /field=posted/.test(body ?? '');
+    });
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    assert.equal(await address.inputValue(), 'cgi://scripts/postpage.sh');
+  }
+  await frame.getByRole('button', { name: 'Post Go Next' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Next page' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/next.sh?from=post');
+  assert.equal(await frame.locator('#next-method').innerText(), 'GET');
+  assert.equal(await frame.locator('#next-count').innerText(), '3');
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    const count = await current.locator('#next-count').textContent().catch(() => '');
+    const method = await current.locator('#next-method').textContent().catch(() => '');
+    return count === '4' && method === 'GET';
+  });
+  assert.equal(await address.inputValue(), 'cgi://scripts/next.sh?from=post');
+  await address.fill('cgi://scripts/redirform.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Redirect form' }).waitFor();
+  await frame.getByRole('button', { name: 'Redir Post' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Next page' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/next.sh?from=post-redirect');
+  assert.equal(await frame.locator('#next-method').innerText(), 'GET');
+  assert.equal(await frame.locator('#next-count').innerText(), '5');
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    const count = await current.locator('#next-count').textContent().catch(() => '');
+    const method = await current.locator('#next-method').textContent().catch(() => '');
+    return count === '6' && method === 'GET';
+  });
+  assert.equal(readFileSync(join(home, 'postredir.count'), 'utf8'), '1', 'reloading after a POST redirect does not replay the POST');
+  assert.equal(await address.inputValue(), 'cgi://scripts/next.sh?from=post-redirect');
+  await address.fill('cgi://scripts/restr.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Restore redirect' }).waitFor();
+  await frame.getByRole('button', { name: 'Restore Redirect Fail' }).click();
+  await page.locator('.notification.error').filter({ hasText: 'nav-failedrr=1' }).waitFor();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return await current.getByRole('heading', { name: 'Next page' }).isVisible().catch(() => false);
+  });
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/next.sh?from=restored');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  assert.equal(await frame.locator('#next-method').innerText(), 'GET');
+  await panel(page).getByRole('button', { name: '后退' }).click();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/next.sh?from=post-redirect');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Next page' }).waitFor();
+
+  await address.fill('cgi://scripts/redirectmethods.sh');
+  await address.press('Enter');
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Redirect methods' }).waitFor();
+  for (const status of [307, 308]) {
+    await frame.getByRole('button', { name: `Send ${status}` }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Method target' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://scripts/target.sh?mode=${status}`);
+    assert.equal(await frame.locator('#target-method').innerText(), 'POST');
+    assert.match(await frame.locator('#target-body').innerText(), /field=preserved/);
+    assert.equal(await frame.locator('#target-count').innerText(), '1');
+    await panel(page).getByRole('button', { name: '刷新' }).click();
+    await until(async () => {
+      const current = panel(page).locator('.preview-frame').contentFrame();
+      const count = await current.locator('#target-count').textContent().catch(() => '');
+      const method = await current.locator('#target-method').textContent().catch(() => '');
+      return count === '2' && method === 'POST';
+    });
+    assert.equal(readFileSync(join(home, `redir${status}.count`), 'utf8'), '1', `reloading after a ${status} redirect posts to the target directly`);
+    assert.equal(await address.inputValue(), `cgi://scripts/target.sh?mode=${status}`);
+    await address.fill('cgi://scripts/redirectmethods.sh');
+    await address.press('Enter');
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Redirect methods' }).waitFor();
+  }
+  for (const status of [307, 308]) {
+    await frame.getByRole('button', { name: `Send Self ${status}` }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: `Self ${status}` }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://scripts/self${status}.sh#same-${status}`);
+    assert.equal(await frame.locator('#self-method').innerText(), 'POST');
+    assert.equal(await frame.locator('#self-count').innerText(), '2');
+    await panel(page).getByRole('button', { name: '刷新' }).click();
+    await until(async () => {
+      const current = panel(page).locator('.preview-frame').contentFrame();
+      const count = await current.locator('#self-count').textContent().catch(() => '');
+      const method = await current.locator('#self-method').textContent().catch(() => '');
+      return count === '3' && method === 'POST';
+    });
+    assert.equal(await address.inputValue(), `cgi://scripts/self${status}.sh#same-${status}`, 'reloading a preserved POST keeps its hash');
+    await panel(page).getByRole('button', { name: '后退' }).click();
+    await until(async () => (await address.inputValue()) === 'cgi://scripts/redirectmethods.sh');
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Redirect methods' }).waitFor();
+  }
+  const backToMethods = async () => {
+    await address.fill('cgi://scripts/redirectmethods.sh');
+    await address.press('Enter');
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Redirect methods' }).waitFor();
+  };
+  await frame.getByRole('button', { name: 'Send Hash' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Method target' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/target.sh?mode=hash#form-frag');
+  assert.equal(await frame.locator('#target-method').innerText(), 'POST');
+  assert.match(await frame.locator('#target-body').innerText(), /field=preserved/);
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return (await current.locator('#target-count').textContent().catch(() => '')) === '2';
+  });
+  assert.equal(await address.inputValue(), 'cgi://scripts/target.sh?mode=hash#form-frag');
+  await frame.getByRole('button', { name: 'Set Hash' }).click();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/target.sh?mode=hash#later');
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return (await current.locator('#target-count').textContent().catch(() => '')) === '3';
+  });
+  assert.equal(await address.inputValue(), 'cgi://scripts/target.sh?mode=hash#later', 'a hash set after a POST page loads survives reload');
+  await backToMethods();
+  await frame.getByRole('button', { name: 'Send Early Hash' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Method target' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/target.sh?mode=early#early');
+  assert.equal(await frame.locator('#target-method').innerText(), 'POST');
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    return (await current.locator('#target-count').textContent().catch(() => '')) === '2';
+  });
+  assert.equal(await address.inputValue(), 'cgi://scripts/target.sh?mode=early#early', 'a hash set before the runtime reports survives reload');
+  for (const [label, mode] of [['Send Programmatic', 'programmatic'], ['Send RequestSubmit', 'request']]) {
+    await backToMethods();
+    await frame.getByRole('button', { name: label }).click();
+    frame = panel(page).locator('.preview-frame').contentFrame();
+    await frame.getByRole('heading', { name: 'Method target' }).waitFor();
+    await until(async () => (await address.inputValue()) === `cgi://scripts/target.sh?mode=${mode}`);
+    assert.equal(await frame.locator('#target-method').innerText(), 'POST');
+    assert.match(await frame.locator('#target-body').innerText(), /field=preserved/);
+    if (mode === 'programmatic') assert.match(await frame.locator('#target-body').innerText(), /submit=shadow/);
+    await panel(page).getByRole('button', { name: '刷新' }).click();
+    await until(async () => {
+      const current = panel(page).locator('.preview-frame').contentFrame();
+      const count = await current.locator('#target-count').textContent().catch(() => '');
+      const body = await current.locator('#target-body').textContent().catch(() => '');
+      return count === '2' && /field=preserved/.test(body ?? '');
+    });
+    assert.equal(await address.inputValue(), `cgi://scripts/target.sh?mode=${mode}`);
+  }
+  await backToMethods();
+  await frame.getByRole('button', { name: 'Send Canceled' }).click();
+  await until(async () => (await frame.locator('form[onsubmit*="preventDefault"]').getAttribute('data-canceled').catch(() => '')) === 'yes');
+  await page.waitForTimeout(150);
+  assert.equal(await address.inputValue(), 'cgi://scripts/redirectmethods.sh');
+  await frame.getByRole('heading', { name: 'Redirect methods' }).waitFor();
+  await frame.getByRole('button', { name: 'Send Synthetic' }).click();
+  await page.waitForTimeout(150);
+  assert.equal(await address.inputValue(), 'cgi://scripts/redirectmethods.sh');
+  await frame.getByRole('heading', { name: 'Redirect methods' }).waitFor();
+  await frame.getByRole('button', { name: 'Send Stopped' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Method target' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/target.sh?mode=stopped');
+  assert.equal(await frame.locator('#target-method').innerText(), 'POST');
+  assert.match(await frame.locator('#target-body').innerText(), /field=preserved/);
+  await backToMethods();
+  await frame.getByRole('button', { name: 'Send Enctype' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Enctype result' }).waitFor();
+  assert.equal(await frame.locator('#enctype-method').innerText(), 'POST');
+  assert.match(await frame.locator('#enctype-type').innerText(), /^multipart\/form-data/);
+  assert.match(await frame.locator('#enctype-body').innerText(), /name="field"[\s\S]*preserved/);
+  await backToMethods();
+  await frame.getByRole('button', { name: 'Send Empty Enctype' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Enctype result' }).waitFor();
+  assert.match(await frame.locator('#enctype-type').innerText(), /^application\/x-www-form-urlencoded/);
+  assert.match(await frame.locator('#enctype-body').innerText(), /field=preserved/);
+  await backToMethods();
+  await frame.locator('input[type=file]').setInputFiles({ name: 'hello.txt', mimeType: 'text/plain', buffer: Buffer.from('file-body') });
+  await frame.getByRole('button', { name: 'Send File' }).click();
+  frame = panel(page).locator('.preview-frame').contentFrame();
+  await frame.getByRole('heading', { name: 'Upload result' }).waitFor();
+  await until(async () => (await address.inputValue()) === 'cgi://scripts/fileecho.sh');
+  assert.equal(await frame.locator('#upload-method').innerText(), 'POST');
+  assert.equal(await frame.locator('#upload-count').innerText(), '1');
+  assert.match(await frame.locator('#upload-body').innerText(), /filename="hello\.txt"[\s\S]*file-body/);
+  await panel(page).getByRole('button', { name: '刷新' }).click();
+  await until(async () => {
+    const current = panel(page).locator('.preview-frame').contentFrame();
+    const count = await current.locator('#upload-count').textContent().catch(() => '');
+    const body = await current.locator('#upload-body').textContent().catch(() => '');
+    return count === '2' && /file-body/.test(body ?? '');
+  });
+  assert.equal(await address.inputValue(), 'cgi://scripts/fileecho.sh');
+  await backToMethods();
+  await frame.getByRole('button', { name: 'Send Missing' }).click();
+  await page.locator('.notification.error').filter({ hasText: 'Not found' }).waitFor();
+  await frame.getByRole('heading', { name: 'Redirect methods' }).waitFor();
   assert.deepEqual(errors, []);
 }));
 

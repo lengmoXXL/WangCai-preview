@@ -214,7 +214,7 @@ test('a burst of changes is read once, and unchanged content leaves the page as 
   await settled();
   app.finish(0, '# Same');
   await settled();
-  const painted = tab.renders;
+  const painted = tab.props.shown.revision;
   app.watches[0].change();
   app.watches[0].change();
   await new Promise(resolve => setTimeout(resolve, 120));
@@ -222,7 +222,8 @@ test('a burst of changes is read once, and unchanged content leaves the page as 
   assert.equal(app.reads.length, 2);
   app.finish(1, '# Same');
   await settled();
-  assert.equal(tab.renders, painted);
+  assert.equal(tab.props.shown.revision, painted);
+  assert.equal(tab.props.shown.content, '# Same');
 });
 
 test('the reload button retries a failed read and clears the failure while it runs', async (t) => {
